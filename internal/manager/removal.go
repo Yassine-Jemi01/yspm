@@ -16,7 +16,7 @@ func RemovePackageFiles(m *Manager, p model.InstalledPackage, rb *transactionRol
 		rel:=filepath.Clean(filepath.FromSlash(e.Path))
 		if filepath.IsAbs(rel)||rel==".."||strings.HasPrefix(rel,".."+string(os.PathSeparator)){return fmt.Errorf("unsafe installed path %q",e.Path)}
 		target:=filepath.Join(m.Paths.Root,rel)
-		if !pathutil.Within(m.Paths.Root,target){return fmt.Errorf("installed path escapes root: %s",e.Path)}
+		if !pathutil.WithinResolved(m.Paths.Root,target){return fmt.Errorf("installed path escapes root through a symlink: %s",e.Path)}
 		_,err:=os.Lstat(target)
 		if os.IsNotExist(err){continue}
 		if err!=nil{return err}
@@ -37,8 +37,7 @@ func RemovePackageFiles(m *Manager, p model.InstalledPackage, rb *transactionRol
 		backup:=filepath.Join(m.Paths.Staging,"rollback-remove",p.Name,rel)
 		if err:=os.MkdirAll(filepath.Dir(backup),0o755);err!=nil{return err}
 		if err:=os.Rename(target,backup);err!=nil{
-			if err:=copyNode(target,backup);err!=nil{return err}
-			if err:=os.RemoveAll(target);err!=nil{return err}
+			if err:=copyNodeFallback(target,backup,copyNode,os.RemoveAll);err!=nil{return err}
 		}
 		rb.entries=append(rb.entries,rollbackEntry{target:target,backup:backup})
 	}

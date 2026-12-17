@@ -52,7 +52,11 @@ func New(user bool, arch string) *Manager {
 	} else {
 		arch = config.NormalizeArch(arch)
 	}
-	return &Manager{User: user, Paths: p, repository: config.RepositoryURL(), arch: arch, initErr: err}
+	repository := config.RepositoryURL()
+	if db, loadErr := store.LoadDBFor(user); loadErr == nil && db.Release != "" {
+		repository = config.ReleaseRepositoryURL(db.Release)
+	}
+	return &Manager{User: user, Paths: p, repository: repository, arch: arch, initErr: err}
 }
 
 func (m *Manager) requirePrivileges(op string) error {
@@ -136,7 +140,7 @@ func (m *Manager) List(upgradable,explicit bool)([]model.InstalledPackage,error)
 		if explicit&&!p.Explicit{continue}
 		if upgradable{
 			candidate,e:=m.findSatisfying(p.Name,"",idx)
-			if e!=nil||compareVersion(candidate.Version,p.Version)<=0{continue}
+			if e!=nil||!packageNeedsUpgrade(candidate,p,idx){continue}
 		}
 		out=append(out,p)
 	}
@@ -233,13 +237,9 @@ func (m *Manager) runTransaction(action string,requested []string,yes,upgrade,au
 		if err:=m.validateConflicts(staged,db);err!=nil{return m.finishFailed(tx,err)}
 		rollback:=&transactionRollback{}
 		for _,sp:=range staged{
-			if err:=m.runScript(sp,"preinstall");err!=nil{return m.finishFailedWithRollback(tx, rollback, err)}
-			if err:=m.commitPackage(sp,db,rollback);err!=nil{return m.finishFailedWithRollback(tx, rollback, err)}
-			hook:="postinstall";if sp.HardcoreLegacy{hook="install"}
-			if err:=m.runScript(sp,hook);err!=nil{return m.finishFailedWithRollback(tx, rollback, err)}
-			if err:=ApplyServices(m,sp.Pkg);err!=nil{return m.finishFailedWithRollback(tx, rollback, err)};if err:=ApplyTriggers(m,sp.Pkg);err!=nil{return m.finishFailedWithRollback(tx, rollback, err)}
-			installed:=m.installedFromStage(sp)
-			installed.Explicit=containsName(plan.Requested,sp.Pkg.Name)||installed.Explicit
+			old:=db.Packages[sp.Pkg.Name]
+			installed,applyErr:=m.applyStagedPackage(sp,db,rollback,containsName(plan.Requested,sp.Pkg.Name)||old.Explicit)
+			if applyErr!=nil{return m.finishFailedWithRollback(tx, rollback, applyErr)}
 			db.Packages[sp.Pkg.Name]=installed
 		}
 		if err:=store.SaveDBFor(m.User,db);err!=nil{return m.finishFailedWithRollback(tx, rollback, err)}
@@ -247,34 +247,196 @@ func (m *Manager) runTransaction(action string,requested []string,yes,upgrade,au
 	})
 }
 
-func (m *Manager) resolve(idx model.Index,db model.Database,requested []string,upgrade bool)(resolvedPlan,error){
-	chosen:=map[string]model.Package{};constraints:=map[string][]string{}
-	queue:=append([]string(nil),requested...)
-	if upgrade{for name,installed:=range db.Packages{candidate,e:=m.findSatisfying(name,"",idx);if e==nil&&(compareVersion(candidate.Version,installed.Version)>0||candidate.Revision>installed.Revision){queue=append(queue,name)}}}
-	seen:=map[string]bool{}
-	for len(queue)>0{
-		expr:=queue[0];queue=queue[1:]
-		r:=parseDependency(expr)
-		key:=r.Name+"@"+r.Arch;constraints[key]=append(constraints[key],r.Op+r.Version)
-		if seen[expr]{continue};seen[expr]=true
-		p,e:=m.chooseWithConstraints(r, constraints[key], idx);if e!=nil{return resolvedPlan{},fmt.Errorf("resolve %q: %w",expr,e)}
-		chosen[p.Name+":"+p.Architecture]=p
-		for _,d:=range p.Dependencies{queue=append(queue,string(d))}
-		queue = append(queue, p.SharedRequires...)
+func (m *Manager) resolve(idx model.Index, db model.Database, requested []string, upgrade bool) (resolvedPlan, error) {
+	roots := append([]string(nil), requested...)
+	if upgrade {
+		var upgradeNames []string
+		for name, installed := range db.Packages {
+			candidate, err := m.findSatisfying(name, "", idx)
+			if err == nil && packageNeedsUpgrade(candidate, installed, idx) {
+				upgradeNames = append(upgradeNames, name)
+			}
+		}
+		sort.Strings(upgradeNames)
+		roots = append(roots, upgradeNames...)
 	}
-	var pkgs []model.Package
-	for _,p:=range chosen{
-		current,ok:=db.Packages[p.Name]
-		if !ok||compareVersion(p.Version,current.Version)>0||p.Revision>current.Revision{pkgs=append(pkgs,p)}
+
+	selected := map[string]model.Package{}
+	const maxResolverPasses = 1024
+	for pass := 0; pass < maxResolverPasses; pass++ {
+		queue := append([]string(nil), roots...)
+		selectedKeys := make([]string, 0, len(selected))
+		for key := range selected {
+			selectedKeys = append(selectedKeys, key)
+		}
+		sort.Strings(selectedKeys)
+		for _, key := range selectedKeys {
+			p := selected[key]
+			for _, dependency := range p.Dependencies {
+				queue = append(queue, string(dependency))
+			}
+			queue = append(queue, p.SharedRequires...)
+		}
+
+		constraints := map[string][]string{}
+		packageConstraints := map[string][]string{}
+		providerByRequest := map[string]string{}
+		nextSelected := map[string]model.Package{}
+		seen := map[string]bool{}
+		var resolutionErr error
+
+		for len(queue) > 0 {
+			expr := queue[0]
+			queue = queue[1:]
+			r := parseDependency(expr)
+			requestKey := r.Name + "@" + r.Arch
+			constraints[requestKey] = append(constraints[requestKey], r.Op+r.Version)
+			if seen[expr] {
+				continue
+			}
+			seen[expr] = true
+
+			p, err := m.chooseWithConstraints(r, constraints[requestKey], idx)
+			if err != nil {
+				if resolutionErr == nil {
+					resolutionErr = fmt.Errorf("resolve %q: %w", expr, err)
+				}
+				continue
+			}
+
+			packageKey := p.Name + ":" + p.Architecture
+			packageConstraints[packageKey] = append(packageConstraints[packageKey], constraints[requestKey]...)
+			if !allSatisfied(p.Version, packageConstraints[packageKey]) {
+				resolved, resolveErr := m.chooseWithConstraints(
+					dependencyRequest{Name: p.Name, Arch: p.Architecture},
+					packageConstraints[packageKey],
+					idx,
+				)
+				if resolveErr != nil {
+					if resolutionErr == nil {
+						resolutionErr = fmt.Errorf(
+							"conflicting dependency constraints for %s (%s): %w",
+							p.Name, strings.Join(packageConstraints[packageKey], ", "), resolveErr,
+						)
+					}
+					continue
+				}
+				p = resolved
+			}
+
+			nextSelected[packageKey] = p
+			providerByRequest[requestKey] = packageKey
+		}
+
+		// Rebuild the graph whenever a selected package changes. This drops
+		// dependencies and constraints contributed by superseded versions
+		// before they can poison the next resolution pass.
+		if !samePackageSelections(selected, nextSelected) {
+			selected = nextSelected
+			continue
+		}
+		if resolutionErr != nil {
+			return resolvedPlan{}, resolutionErr
+		}
+
+		reachable := map[string]bool{}
+		var visit func(string) error
+		visit = func(expr string) error {
+			r := parseDependency(expr)
+			requestKey := r.Name + "@" + r.Arch
+			packageKey, ok := providerByRequest[requestKey]
+			if !ok {
+				return fmt.Errorf("dependency %q has no selected provider", expr)
+			}
+			if reachable[packageKey] {
+				return nil
+			}
+			p, ok := selected[packageKey]
+			if !ok {
+				return fmt.Errorf("dependency %q selected missing package %s", expr, packageKey)
+			}
+			reachable[packageKey] = true
+			for _, dependency := range p.Dependencies {
+				if err := visit(string(dependency)); err != nil {
+					return err
+				}
+			}
+			for _, dependency := range p.SharedRequires {
+				if err := visit(dependency); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+		for _, root := range roots {
+			if err := visit(root); err != nil {
+				return resolvedPlan{}, err
+			}
+		}
+
+		var packages []model.Package
+		for packageKey, p := range selected {
+			if !reachable[packageKey] {
+				continue
+			}
+			current, installed := db.Packages[p.Name]
+			if !installed || packageNeedsUpgrade(p, current, idx) {
+				packages = append(packages, p)
+			}
+		}
+		sort.Slice(packages, func(i, j int) bool { return packages[i].Name < packages[j].Name })
+		plannedNames := make(map[string]bool, len(packages))
+		for _, p := range packages {
+			plannedNames[p.Name] = true
+		}
+		for _, p := range packages {
+			for _, conflict := range p.Conflicts {
+				if _, installed := db.Packages[conflict]; installed &&
+					!plannedNames[conflict] && !containsString(p.Replaces, conflict) {
+					return resolvedPlan{}, fmt.Errorf("%s conflicts with installed package %s", p.Name, conflict)
+				}
+				if plannedNames[conflict] {
+					return resolvedPlan{}, fmt.Errorf("%s conflicts with %s in transaction", p.Name, conflict)
+				}
+			}
+		}
+		return resolvedPlan{Packages: packages, Requested: requested}, nil
 	}
-	sort.Slice(pkgs,func(i,j int)bool{return pkgs[i].Name<pkgs[j].Name})
-	for _,p:=range pkgs{
-		for _,c:=range p.Conflicts{
-			if _,ok:=db.Packages[c];ok&&!containsName(requested,c)&&!containsString(p.Replaces,c){return resolvedPlan{},fmt.Errorf("%s conflicts with installed package %s",p.Name,c)}
-			for _,q:=range pkgs{if q.Name==c{return resolvedPlan{},fmt.Errorf("%s conflicts with %s in transaction",p.Name,c)}}
+	return resolvedPlan{}, fmt.Errorf("dependency resolution did not converge after %d passes", maxResolverPasses)
+}
+
+func samePackageSelections(a, b map[string]model.Package) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for key, left := range a {
+		right, ok := b[key]
+		if !ok ||
+			left.Name != right.Name ||
+			left.Architecture != right.Architecture ||
+			left.Version != right.Version ||
+			left.Revision != right.Revision ||
+			left.ABI != right.ABI ||
+			left.Format != right.Format ||
+			left.SHA256 != right.SHA256 {
+			return false
 		}
 	}
-	return resolvedPlan{Packages:pkgs,Requested:requested},nil
+	return true
+}
+
+func packageNeedsUpgrade(candidate model.Package, installed model.InstalledPackage, idx model.Index) bool {
+	if compareVersion(candidate.Version, installed.Version) > 0 || candidate.Revision > installed.Revision {
+		return true
+	}
+	candidateABI := candidate.ABI
+	if candidateABI == "" {
+		candidateABI = idx.ABI
+	}
+	if candidateABI != installed.ABI || candidate.Architecture != installed.Architecture || candidate.Format != installed.Format {
+		return true
+	}
+	return candidate.SHA256 != installed.Checksum
 }
 
 func (m *Manager) chooseWithConstraints(r dependencyRequest,constraints []string,idx model.Index)(model.Package,error){
@@ -518,7 +680,7 @@ func (m *Manager) commitPackage(sp stagedPackage,db model.Database,rb *transacti
 		if e.Type=="dir"{continue}
 		rel:=filepath.Clean(filepath.FromSlash(e.Path));if filepath.IsAbs(rel)||rel==".."||strings.HasPrefix(rel,".."+string(os.PathSeparator)){return fmt.Errorf("unsafe package path %q",e.Path)}
 		src:=filepath.Join(sp.Stage,rel);target:=filepath.Join(m.Paths.Root,rel)
-		if !pathutil.Within(m.Paths.Root,target){return fmt.Errorf("package path escapes root: %s",e.Path)}
+		if !pathutil.WithinResolved(m.Paths.Root,target){return fmt.Errorf("package path escapes root through a symlink: %s",e.Path)}
 		if err:=os.MkdirAll(filepath.Dir(target),0o755);err!=nil{return err}
 		if _,err:=os.Lstat(target);err==nil{
 			if _,ok:=ownerForPath(db,e.Path);!ok&&!isConfig(sp.Pkg,e.Path){
@@ -533,21 +695,44 @@ func (m *Manager) commitPackage(sp stagedPackage,db model.Database,rb *transacti
 				if old,ok:=findPreviousConfigHash(db,e.Path);ok&&currentHash==old{
 					backup:=filepath.Join(sp.Stage,".backup",rel);if err:=os.MkdirAll(filepath.Dir(backup),0o755);err!=nil{return err};if err:=os.Rename(target,backup);err!=nil{return err};rb.entries=append(rb.entries,rollbackEntry{target:target,backup:backup})
 				}else{
-					dist:=target+".yspm-dist";if err:=os.RemoveAll(dist);err!=nil{return err};if err:=copyNode(src,dist);err!=nil{return err};continue
+					dist:=target+".yspm-dist"
+					distStage:=filepath.Join(sp.Stage,".yspm-dist",rel)
+					if err:=os.MkdirAll(filepath.Dir(distStage),0o755);err!=nil{return err}
+					if err:=copyNode(src,distStage);err!=nil{return err}
+					distBackup:=filepath.Join(sp.Stage,".backup-yspm-dist",rel)
+					if _,err:=os.Lstat(dist);err==nil{
+						if err:=os.MkdirAll(filepath.Dir(distBackup),0o755);err!=nil{return err}
+						if err:=os.Rename(dist,distBackup);err!=nil{return err}
+						rb.entries=append(rb.entries,rollbackEntry{target:dist,backup:distBackup})
+					}else if !os.IsNotExist(err){return err}
+					if err:=os.Rename(distStage,dist);err!=nil{return err}
+					rb.entries=append(rb.entries,rollbackEntry{target:dist})
+					continue
 				}
 			}else{
 				backup:=filepath.Join(sp.Stage,".backup",rel);if err:=os.MkdirAll(filepath.Dir(backup),0o755);err!=nil{return err};if err:=os.Rename(target,backup);err!=nil{return err};rb.entries=append(rb.entries,rollbackEntry{target:target,backup:backup})
 			}
 		}else if !os.IsNotExist(err){return err}
 		if err:=os.Rename(src,target);err!=nil{
-			if copyErr:=copyNode(src,target);copyErr!=nil{return copyErr}
-			if removeErr:=os.RemoveAll(src);removeErr!=nil {
-				cleanupErr:=os.RemoveAll(target)
-				if cleanupErr!=nil{return errors.Join(fmt.Errorf("remove staged source %s: %w",src,removeErr),fmt.Errorf("clean incomplete destination %s: %w",target,cleanupErr))}
-				return fmt.Errorf("remove staged source %s after copy: %w",src,removeErr)
-			}
+			if copyErr:=copyNodeFallback(src,target,copyNode,os.RemoveAll);copyErr!=nil{return copyErr}
 		}
 		rb.entries=append(rb.entries,rollbackEntry{target:target})
+	}
+	return nil
+}
+
+func copyNodeFallback(src, dst string, copy func(string, string) error, remove func(string) error) error {
+	if err := copy(src, dst); err != nil {
+		if cleanupErr := os.RemoveAll(dst); cleanupErr != nil {
+			return errors.Join(err, fmt.Errorf("clean incomplete destination %s: %w", dst, cleanupErr))
+		}
+		return err
+	}
+	// Keep the complete destination if source cleanup fails. RemoveAll may
+	// already have removed part of a directory, so deleting the copy could
+	// turn a recoverable duplicate into data loss.
+	if err := remove(src); err != nil {
+		return fmt.Errorf("remove staged source %s after copy: %w", src, err)
 	}
 	return nil
 }
@@ -608,6 +793,31 @@ func copyNode(src, dst string) error {
 	return nil
 }
 
+func (m *Manager) applyStagedPackage(sp stagedPackage, db model.Database, rb *transactionRollback, explicit bool) (model.InstalledPackage, error) {
+	if err := m.runScript(sp, "preinstall"); err != nil {
+		return model.InstalledPackage{}, err
+	}
+	if err := m.commitPackage(sp, db, rb); err != nil {
+		return model.InstalledPackage{}, err
+	}
+	hook := "postinstall"
+	if sp.HardcoreLegacy {
+		hook = "install"
+	}
+	if err := m.runScript(sp, hook); err != nil {
+		return model.InstalledPackage{}, err
+	}
+	if err := ApplyServices(m, sp.Pkg); err != nil {
+		return model.InstalledPackage{}, err
+	}
+	if err := ApplyTriggers(m, sp.Pkg); err != nil {
+		return model.InstalledPackage{}, err
+	}
+	installed := m.installedFromStage(sp)
+	installed.Explicit = explicit
+	return installed, nil
+}
+
 func (m *Manager) installedFromStage(sp stagedPackage)model.InstalledPackage{
 	hashes:=map[string]string{};configs:=map[string]string{};files:=[]string{}
 	for _,e:=range sp.Manifest{if e.Type!="dir"{files=append(files,e.Path);if e.Type=="file"{hashes[e.Path]=e.SHA256;if isConfig(sp.Pkg,e.Path){configs[e.Path]=e.SHA256}}}}
@@ -637,40 +847,97 @@ func (m *Manager) runScript(sp stagedPackage,name string)error{
 	out,err:=cmd.CombinedOutput();if err!=nil{return fmt.Errorf("%s hook for %s failed: %w: %s",name,sp.Pkg.Name,err,strings.TrimSpace(string(out)))};return nil
 }
 
-func (m *Manager) RemoveMany(names []string,yes,autoSnapshot bool)error{
-	if err:=m.requirePrivileges("remove");err!=nil{return err}
-	return withLock(m.Paths.State,func()error{
-		db,err:=store.LoadDBFor(m.User);if err!=nil{return err}
-		idx,err:=m.index();if err!=nil{return err}
-		if db.Release!=""&&db.Release!=idx.Release{return fmt.Errorf("installed release %s differs from repository %s",db.Release,idx.Release)}
-		if config.IsHardcoreRepository(){if _,err:=m.syncLegacyPackages(&db);err!=nil{return err}}
-		for _,name:=range names{if _,ok:=db.Packages[name];!ok{return fmt.Errorf("package %q is not installed",name)}}
-		for _,name:=range names{
-			for otherName,other:=range db.Packages{if otherName==name||containsName(names,otherName){continue};if dependsOn(other.Dependencies,name){return fmt.Errorf("cannot remove %q: installed package %q depends on it",name,otherName)}}
-		}
-		if !yes{fmt.Printf("Remove %s? [y/N] ",strings.Join(names,", "));if !confirm(""){fmt.Println("Aborted.");return nil}}
-		if autoSnapshot && !m.User {
-			if _, err := CreateSnapshot(m); err != nil {
-				return fmt.Errorf("create pre-removal snapshot: %w", err)
-			}
-		}
-		tx, err := m.startTransaction("remove",names,""); if err != nil { return err }
-		rb:=&transactionRollback{}
-		for _,name:=range names{
-			p:=db.Packages[name]
-			if p.Format==repo.HardcorePackageFormat {
-				if err:=m.runInstalledHook(p,"uninstall");err!=nil{return m.finishFailed(tx,err)}
-			} else if err:=m.runInstalledHook(p,"preremove");err!=nil{return m.finishFailed(tx,err)}
-			if err:=RemovePackageFiles(m,p,rb);err!=nil{return m.finishFailedWithRollback(tx, rb, err)}
-			if err:=DisableServices(m,p.Services);err!=nil{return m.finishFailedWithRollback(tx, rb, err)}
-			if p.Format!=repo.HardcorePackageFormat {
-				if err:=m.runInstalledHook(p,"postremove");err!=nil{return m.finishFailedWithRollback(tx, rb, err)}
-			}
-			delete(db.Packages,name)
-		}
-		if err:=store.SaveDBFor(m.User,db);err!=nil{return m.finishFailedWithRollback(tx, rb, err)}
-				return m.finishCommitted(tx, rb.finalize())
+func (m *Manager) RemoveMany(names []string, yes, autoSnapshot bool) error {
+	if err := m.requirePrivileges("remove"); err != nil {
+		return err
+	}
+	return withLock(m.Paths.State, func() error {
+		return m.removeManyLocked(names, yes, autoSnapshot)
 	})
+}
+
+func (m *Manager) removeManyLocked(names []string, yes, autoSnapshot bool) error {
+	db, err := store.LoadDBFor(m.User)
+	if err != nil {
+		return err
+	}
+	idx, err := m.index()
+	if err != nil {
+		return err
+	}
+	if db.Release != "" && db.Release != idx.Release {
+		return fmt.Errorf("installed release %s differs from repository %s", db.Release, idx.Release)
+	}
+	if config.IsHardcoreRepository() {
+		if _, err := m.syncLegacyPackages(&db); err != nil {
+			return err
+		}
+	}
+	for _, name := range names {
+		if _, ok := db.Packages[name]; !ok {
+			return fmt.Errorf("package %q is not installed", name)
+		}
+	}
+	for _, name := range names {
+		for otherName, other := range db.Packages {
+			if otherName == name || containsName(names, otherName) {
+				continue
+			}
+			if dependsOn(other.Dependencies, name) {
+				return fmt.Errorf("cannot remove %q: installed package %q depends on it", name, otherName)
+			}
+		}
+	}
+	if !yes {
+		fmt.Printf("Remove %s? [y/N] ", strings.Join(names, ", "))
+		if !confirm("") {
+			fmt.Println("Aborted.")
+			return nil
+		}
+	}
+	if autoSnapshot && !m.User {
+		if _, err := CreateSnapshot(m); err != nil {
+			return fmt.Errorf("create pre-removal snapshot: %w", err)
+		}
+	}
+	tx, err := m.startTransaction("remove", names, "")
+	if err != nil {
+		return err
+	}
+	rb := &transactionRollback{}
+	for _, name := range names {
+		p := db.Packages[name]
+		if p.Format == repo.HardcorePackageFormat {
+			if err := m.runRemovalHook(tx, rb, p, "uninstall"); err != nil {
+				return err
+			}
+		} else if err := m.runRemovalHook(tx, rb, p, "preremove"); err != nil {
+			return err
+		}
+		if err := RemovePackageFiles(m, p, rb); err != nil {
+			return m.finishFailedWithRollback(tx, rb, err)
+		}
+		if err := DisableServices(m, p.Services); err != nil {
+			return m.finishFailedWithRollback(tx, rb, err)
+		}
+		if p.Format != repo.HardcorePackageFormat {
+			if err := m.runInstalledHook(p, "postremove"); err != nil {
+				return m.finishFailedWithRollback(tx, rb, err)
+			}
+		}
+		delete(db.Packages, name)
+	}
+	if err := store.SaveDBFor(m.User, db); err != nil {
+		return m.finishFailedWithRollback(tx, rb, err)
+	}
+	return m.finishCommitted(tx, rb.finalize())
+}
+
+func (m *Manager) runRemovalHook(tx model.Transaction, rb *transactionRollback, p model.InstalledPackage, name string) error {
+	if err := m.runInstalledHook(p, name); err != nil {
+		return m.finishFailedWithRollback(tx, rb, err)
+	}
+	return nil
 }
 
 func (m *Manager) runInstalledHook(p model.InstalledPackage,name string) error {
@@ -705,10 +972,48 @@ func copyHooks(in map[string]string) map[string]string {
 	return out
 }
 
-func (m *Manager) Autoremove(yes,autoSnapshot bool)error{
-	for{db,err:=store.LoadDBFor(m.User);if err!=nil{return err};var c []string
-		for name,p:=range db.Packages{if p.Explicit{continue};needed:=false;for otherName,other:=range db.Packages{if otherName!=name&&dependsOn(other.Dependencies,name){needed=true;break}};if !needed{c=append(c,name)}}
-		if len(c)==0{fmt.Println("No automatically installed packages can be removed.");return nil};sort.Strings(c);if err:=m.RemoveMany(c,yes,autoSnapshot);err!=nil{return err};if !yes{return nil}}
+func (m *Manager) Autoremove(yes, autoSnapshot bool) error {
+	if err := m.requirePrivileges("autoremove"); err != nil {
+		return err
+	}
+	// Keep candidate discovery and removal under the same transaction lock.
+	// Otherwise a concurrent install could make a package explicit after it
+	// was selected for autoremove but before RemoveMany acquires the lock.
+	return withLock(m.Paths.State, func() error {
+		for {
+			db, err := store.LoadDBFor(m.User)
+			if err != nil {
+				return err
+			}
+			var candidates []string
+			for name, pkg := range db.Packages {
+				if pkg.Explicit {
+					continue
+				}
+				needed := false
+				for otherName, other := range db.Packages {
+					if otherName != name && dependsOn(other.Dependencies, name) {
+						needed = true
+						break
+					}
+				}
+				if !needed {
+					candidates = append(candidates, name)
+				}
+			}
+			if len(candidates) == 0 {
+				fmt.Println("No automatically installed packages can be removed.")
+				return nil
+			}
+			sort.Strings(candidates)
+			if err := m.removeManyLocked(candidates, yes, autoSnapshot); err != nil {
+				return err
+			}
+			if !yes {
+				return nil
+			}
+		}
+	})
 }
 
 func (m *Manager) Clean()error{if err:=os.RemoveAll(m.Paths.Cache);err!=nil{return err};fmt.Println("Package cache cleaned.");return nil}
@@ -743,6 +1048,16 @@ func (m *Manager) History()error{db,err:=store.LoadDBFor(m.User);if err!=nil{ret
 func (m *Manager) Transaction(id string)error{t,err:=store.GetTransactionFor(m.User,id);if err!=nil{return err};fmt.Printf("ID: %s\nAction: %s\nStatus: %s\nStarted: %s\n",t.ID,t.Action,t.Status,t.StartedAt.Format(time.RFC3339));if !t.FinishedAt.IsZero(){fmt.Printf("Finished: %s\n",t.FinishedAt.Format(time.RFC3339))};if t.Error!=""{fmt.Printf("Error: %s\n",t.Error)};return nil}
 func (m *Manager) Release()error{db,err:=store.LoadDBFor(m.User);if err!=nil{return err};idx,err:=m.index();if err!=nil{return err};fmt.Printf("Installed release: %s\nRepository release: %s\nABI: %s\nPackages installed: %d\n",db.Release,idx.Release,valueOr(db.ABI,"none"),len(db.Packages));return nil}
 
+func validateReleaseTarget(requested, actual string) error {
+	if strings.TrimSpace(requested) == "" || strings.TrimSpace(actual) == "" {
+		return errors.New("requested release and repository release must be non-empty")
+	}
+	if strings.TrimSpace(requested) != strings.TrimSpace(actual) {
+		return fmt.Errorf("requested release %s but repository index declares release %s", requested, actual)
+	}
+	return nil
+}
+
 func (m *Manager) UpgradeRelease(release string, yes, autoSnapshot bool) error {
 	if err := m.requirePrivileges("release upgrade"); err != nil {
 		return err
@@ -765,27 +1080,37 @@ func (m *Manager) UpgradeRelease(release string, yes, autoSnapshot bool) error {
 		if err := repo.ValidateStableIndex(idx); err != nil {
 			return err
 		}
+		if err := validateReleaseTarget(release, idx.Release); err != nil {
+			return err
+		}
 		if !yes {
 			fmt.Printf("Upgrade release %s -> %s? [y/N] ", db.Release, release)
 			if !confirm("") {
 				return nil
 			}
 		}
+		oldRepo := m.repository
+		m.repository = source
+		restoreRepository := true
+		defer func() {
+			if restoreRepository {
+				m.repository = oldRepo
+			}
+		}()
+
 		plan, err := m.resolve(idx, db, nil, true)
 		if err != nil {
 			return fmt.Errorf("release resolution failed: %w", err)
 		}
 
-		oldRepo := m.repository
-		m.repository = source
-		defer func() { m.repository = oldRepo }()
-
+		snapshotID := ""
 		if autoSnapshot && !m.User {
-			if _, err := CreateSnapshot(m); err != nil {
+			snapshotID, err = CreateSnapshot(m)
+			if err != nil {
 				return fmt.Errorf("create pre-release-upgrade snapshot: %w", err)
 			}
 		}
-		tx, err := m.startTransaction("release-upgrade", namesFromPackages(plan.Packages), "")
+		tx, err := m.startTransaction("release-upgrade", namesFromPackages(plan.Packages), snapshotID)
 		if err != nil {
 			return err
 		}
@@ -803,15 +1128,20 @@ func (m *Manager) UpgradeRelease(release string, yes, autoSnapshot bool) error {
 			return m.finishFailed(tx, err)
 		}
 		for _, sp := range staged {
-			if err := m.commitPackage(sp, db, rb); err != nil {
-				return m.finishFailedWithRollback(tx, rb, err)
+			old := db.Packages[sp.Pkg.Name]
+			installed, applyErr := m.applyStagedPackage(sp, db, rb, old.Explicit)
+			if applyErr != nil {
+				return m.finishFailedWithRollback(tx, rb, applyErr)
 			}
-			db.Packages[sp.Pkg.Name] = m.installedFromStage(sp)
+			db.Packages[sp.Pkg.Name] = installed
 		}
 		db.Release, db.ABI = idx.Release, idx.ABI
 		if err := store.SaveDBFor(m.User, db); err != nil {
 			return m.finishFailedWithRollback(tx, rb, err)
 		}
+		// The release is committed. Keep this Manager on the new repository;
+		// future Manager instances derive the same URL from the database release.
+		restoreRepository = false
 		cleanupErr := rb.finalize()
 		statusErr := m.finishSuccess(tx)
 		cacheErr := repo.CacheFetchedIndexFor(rawIndex, signature, m.User)

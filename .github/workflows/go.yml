@@ -28,6 +28,7 @@ jobs:
           internal/manager/dependency_parse_test.go
           internal/manager/version.go
           internal/manager/version_test.go
+          internal/manager/release_upgrade_integration_test.go
           internal/store/store.go
           internal/store/store_test.go
           internal/repo/release.go

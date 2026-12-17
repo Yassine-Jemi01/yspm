@@ -37,6 +37,7 @@ type boundedPackageTarReader struct {
 	tar      *tar.Reader
 	entries  int
 	expanded int64
+	seenPaths map[string]bool
 }
 
 func openPackageTarReader(path string) (*boundedPackageTarReader, error) {
@@ -54,7 +55,7 @@ func openPackageTarReader(path string) (*boundedPackageTarReader, error) {
 	}
 	limited := &io.LimitedReader{R: gr, N: maxTarStreamBytes + 1}
 	return &boundedPackageTarReader{
-		file: file, gzip: gr, limited: limited, tar: tar.NewReader(limited),
+		file: file, gzip: gr, limited: limited, tar: tar.NewReader(limited), seenPaths: make(map[string]bool),
 	}, nil
 }
 
@@ -80,6 +81,10 @@ func (r *boundedPackageTarReader) Next() (*tar.Header, error) {
 	if err != nil {
 		return nil, err
 	}
+	if r.seenPaths[name] {
+		return nil, fmt.Errorf("duplicate package archive path %q", name)
+	}
+	r.seenPaths[name] = true
 	switch header.Typeflag {
 	case tar.TypeReg:
 		if r.expanded > maxTarExpandedBytes-header.Size {
@@ -104,6 +109,16 @@ func (r *boundedPackageTarReader) Next() (*tar.Header, error) {
 	return header, nil
 }
 
+func (r *boundedPackageTarReader) Finish() error {
+	if _, err := io.Copy(io.Discard, r.limited); err != nil {
+		return fmt.Errorf("verify complete package gzip stream: %w", err)
+	}
+	if r.limited.N <= 0 {
+		return fmt.Errorf("package expanded archive exceeds %d-byte limit", maxTarStreamBytes)
+	}
+	return nil
+}
+
 func (r *boundedPackageTarReader) Close() error {
 	var closeErr error
 	if err := r.gzip.Close(); err != nil {
@@ -121,6 +136,8 @@ func ReadPackageMetadata(path string) (pkg model.Package, retErr error) {
 		return model.Package{}, err
 	}
 	defer func() { retErr = errors.Join(retErr, r.Close()) }()
+
+	metadataSeen := false
 	for {
 		h, err := r.Next()
 		if err != nil {
@@ -129,8 +146,14 @@ func ReadPackageMetadata(path string) (pkg model.Package, retErr error) {
 		if h == nil {
 			break
 		}
-		if h.Name != "metadata.json" || h.Typeflag != tar.TypeReg {
+		if h.Name != "metadata.json" {
 			continue
+		}
+		if h.Typeflag != tar.TypeReg {
+			return model.Package{}, errors.New("metadata.json must be a regular file")
+		}
+		if metadataSeen {
+			return model.Package{}, errors.New("package contains duplicate metadata.json entries")
 		}
 		data, err := io.ReadAll(io.LimitReader(r.tar, (64<<20)+1))
 		if err != nil {
@@ -142,9 +165,15 @@ func ReadPackageMetadata(path string) (pkg model.Package, retErr error) {
 		if err := json.Unmarshal(data, &pkg); err != nil {
 			return model.Package{}, fmt.Errorf("invalid package metadata: %w", err)
 		}
-		return pkg, nil
+		metadataSeen = true
 	}
-	return model.Package{}, errors.New("package does not contain metadata.json")
+	if err := r.Finish(); err != nil {
+		return model.Package{}, err
+	}
+	if !metadataSeen {
+		return model.Package{}, errors.New("package does not contain metadata.json")
+	}
+	return pkg, nil
 }
 
 func ReadPackageData(path string) (out PackageData, retErr error) {
@@ -164,7 +193,13 @@ func ReadPackageData(path string) (out PackageData, retErr error) {
 			break
 		}
 		switch {
-		case h.Name == "metadata.json" && (h.Typeflag == tar.TypeReg):
+		case h.Name == "metadata.json":
+			if h.Typeflag != tar.TypeReg {
+				return PackageData{}, errors.New("metadata.json must be a regular file")
+			}
+			if metadataSeen {
+				return PackageData{}, errors.New("package contains duplicate metadata.json entries")
+			}
 			data, err := io.ReadAll(io.LimitReader(r.tar, (64<<20)+1))
 			if err != nil {
 				return PackageData{}, err
@@ -186,6 +221,9 @@ func ReadPackageData(path string) (out PackageData, retErr error) {
 			}
 			out.Scripts[strings.TrimPrefix(h.Name, "scripts/")] = string(data)
 		}
+	}
+	if err := r.Finish(); err != nil {
+		return PackageData{}, err
 	}
 	if !metadataSeen || out.Metadata.Name == "" {
 		return PackageData{}, errors.New("package metadata missing name")
@@ -422,6 +460,9 @@ func ListPackageFiles(path string) (out []model.FileEntry, retErr error) {
 		}
 		out = append(out, entry)
 	}
+	if err := r.Finish(); err != nil {
+		return nil, err
+	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
 	return out, nil
 }
@@ -551,17 +592,24 @@ func filesystemManifest(root string) ([]model.FileEntry, error) {
 		if info.Mode()&os.ModeSymlink != 0 {
 			e.Type = "symlink"
 			target, err := os.Readlink(path)
-			if err != nil { return err }
+			if err != nil {
+				return err
+			}
+			if err := safeSymlinkTarget(e.Path, target); err != nil {
+				return fmt.Errorf("unsafe package symlink %q: %w", e.Path, err)
+			}
 			e.LinkTarget = target
 		} else if info.IsDir() {
 			e.Type = "dir"
 		} else if info.Mode().IsRegular() {
 			e.Type = "file"
 			h, err := fileSHA256(path)
-			if err != nil { return err }
+			if err != nil {
+				return err
+			}
 			e.SHA256 = h
 		} else {
-			return nil
+			return fmt.Errorf("unsupported package file type %s: %s", info.Mode().Type(), path)
 		}
 		out = append(out, e)
 		return nil
