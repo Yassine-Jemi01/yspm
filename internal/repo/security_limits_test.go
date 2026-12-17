@@ -2,9 +2,11 @@ package repo
 
 import (
 	"archive/zip"
+	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/binary"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -153,5 +155,51 @@ func TestExtractZipRejectsDuplicateNamesBeforeWriting(t *testing.T) {
 	}
 	if _, err := os.Stat(destination); !os.IsNotExist(err) {
 		t.Fatalf("destination should not be created for invalid ZIP: %v", err)
+	}
+}
+
+
+func TestExtractZipRejectsCorruptEntryCRC(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "corrupt-crc.zip")
+	file, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writer := zip.NewWriter(file)
+	entry, err := writer.Create("bin/tool")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := entry.Write([]byte("valid payload")); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	archive, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	centralDirectory := []byte("PK\\x01\\x02")
+	offset := bytes.Index(archive, centralDirectory)
+	if offset < 0 || offset+20 > len(archive) {
+		t.Fatal("ZIP central directory entry not found")
+	}
+	crc := binary.LittleEndian.Uint32(archive[offset+16 : offset+20])
+	binary.LittleEndian.PutUint32(archive[offset+16:offset+20], crc^0xffffffff)
+	if err := os.WriteFile(path, archive, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	destination := filepath.Join(t.TempDir(), "stage")
+	if err := ExtractArchive(path, "zip", destination); err == nil {
+		t.Fatal("expected corrupt ZIP entry CRC to be rejected")
+	}
+	if _, err := os.Stat(filepath.Join(destination, "bin", "tool")); !os.IsNotExist(err) {
+		t.Fatalf("corrupt ZIP payload was left in the destination: %v", err)
 	}
 }
