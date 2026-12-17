@@ -381,16 +381,18 @@ func (m *Manager) resolve(idx model.Index, db model.Database, requested []string
 			}
 		}
 		sort.Slice(packages, func(i, j int) bool { return packages[i].Name < packages[j].Name })
+		plannedNames := make(map[string]bool, len(packages))
+		for _, p := range packages {
+			plannedNames[p.Name] = true
+		}
 		for _, p := range packages {
 			for _, conflict := range p.Conflicts {
 				if _, installed := db.Packages[conflict]; installed &&
-					!containsName(requested, conflict) && !containsString(p.Replaces, conflict) {
+					!plannedNames[conflict] && !containsString(p.Replaces, conflict) {
 					return resolvedPlan{}, fmt.Errorf("%s conflicts with installed package %s", p.Name, conflict)
 				}
-				for _, other := range packages {
-					if other.Name == conflict {
-						return resolvedPlan{}, fmt.Errorf("%s conflicts with %s in transaction", p.Name, conflict)
-					}
+				if plannedNames[conflict] {
+					return resolvedPlan{}, fmt.Errorf("%s conflicts with %s in transaction", p.Name, conflict)
 				}
 			}
 		}
