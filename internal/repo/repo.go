@@ -1078,6 +1078,17 @@ func extractZip(archivePath, destination string) (retErr error) {
 			return err
 		}
 		n, copyErr := io.CopyN(out, in, int64(entry.file.UncompressedSize64))
+		if copyErr == nil {
+			// Reading exactly the advertised size does not necessarily drive
+			// archive/zip to EOF. Drain the remainder so its checksum reader
+			// verifies the CRC before this entry is accepted.
+			remaining, verifyErr := io.Copy(io.Discard, in)
+			if verifyErr != nil {
+				copyErr = fmt.Errorf("verify ZIP entry %q checksum: %w", entry.name, verifyErr)
+			} else if remaining != 0 {
+				copyErr = fmt.Errorf("ZIP entry %q contains data beyond its declared size", entry.name)
+			}
+		}
 		closeOutErr := out.Close()
 		closeInErr := in.Close()
 		if copyErr != nil {
