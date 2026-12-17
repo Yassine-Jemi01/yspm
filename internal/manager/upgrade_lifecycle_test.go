@@ -20,7 +20,6 @@ func stagedLifecycleFixture(t *testing.T, postinstall string) (*Manager, stagedP
 	if err := os.WriteFile(source, []byte("new executable\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	order := filepath.Join(root, "hook-order")
 	sp := stagedPackage{
 		Pkg: model.Package{Name: "demo", Version: "1.0.0", Format: "yspkg"},
 		Stage: stage,
@@ -30,7 +29,6 @@ func stagedLifecycleFixture(t *testing.T, postinstall string) (*Manager, stagedP
 			"postinstall": postinstall,
 		},
 	}
-	_ = order
 	return &Manager{User: true, Paths: config.Paths{Root: root}}, sp, &transactionRollback{}
 }
 
