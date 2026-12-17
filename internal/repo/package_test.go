@@ -46,3 +46,35 @@ func TestYSPKGBuildReadAndExtract(t *testing.T) {
 	if err != nil { t.Fatal(err) }
 	if string(b) != "#!/bin/sh\necho hello\n" { t.Fatalf("unexpected extracted content: %q", b) }
 }
+
+
+func TestReadPackageMetadataRejectsCorruptGzipTrailer(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "payload"), []byte("package payload"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pkg := model.Package{
+		Name: "metadata-check", Version: "1.0.0", OS: "linux",
+		Architecture: "x86_64", ABI: "yspm-abi-1",
+		Format: PackageFormat, License: "GPL-3.0",
+	}
+	archive := filepath.Join(t.TempDir(), "metadata-check.yspkg")
+	if err := BuildPackage(root, archive, pkg, ""); err != nil {
+		t.Fatalf("build package: %v", err)
+	}
+	data, err := os.ReadFile(archive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(data) < 8 {
+		t.Fatal("package archive is too short to contain a gzip trailer")
+	}
+	// Corrupt the gzip CRC32 while leaving the tar metadata header readable.
+	data[len(data)-8] ^= 0xff
+	if err := os.WriteFile(archive, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadPackageMetadata(archive); err == nil {
+		t.Fatal("expected metadata reader to reject a corrupt gzip trailer")
+	}
+}
