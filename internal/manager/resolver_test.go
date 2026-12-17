@@ -75,3 +75,31 @@ func TestResolveRejectsUnsatisfiedDependencyVersion(t *testing.T) {
 		t.Fatal("expected dependency version conflict to fail resolution")
 	}
 }
+
+
+func TestResolveRejectsConflictingConstraintsThroughProvideAlias(t *testing.T) {
+	m := New(true, "x86_64")
+	app := packageForResolver("app", "1.0.0")
+	app.Dependencies = []model.Dependency{"virtual>=2.0", "provider<2.0"}
+
+	oldProvider := packageForResolver("provider", "1.5.0")
+	oldProvider.Provides = []string{"virtual"}
+	newProvider := packageForResolver("provider", "2.5.0")
+	newProvider.Provides = []string{"virtual"}
+
+	idx := model.Index{
+		Release: "1",
+		Channel: "stable",
+		ABI:     "test-abi-1",
+		Packages: []model.Package{app, oldProvider, newProvider},
+	}
+	db := model.Database{
+		Release:  "1",
+		ABI:      "test-abi-1",
+		Packages: map[string]model.InstalledPackage{},
+	}
+
+	if _, err := m.resolve(idx, db, []string{"app"}, false); err == nil {
+		t.Fatal("expected resolver to reject incompatible constraints on a package selected through its name and Provide alias")
+	}
+}
