@@ -185,3 +185,35 @@ func TestResolveDropsDependenciesOfSupersededProviderVersion(t *testing.T) {
 		t.Fatalf("final plan contains unrelated packages: %#v", got)
 	}
 }
+
+
+func TestResolveUpgradeReinstallsPackageWhenABIChanges(t *testing.T) {
+	m := New(true, "x86_64")
+	candidate := packageForResolver("demo", "1.0.0")
+	candidate.ABI = "test-abi-2"
+	idx := model.Index{
+		Release: "2",
+		Channel: "stable",
+		ABI:     "test-abi-2",
+		Packages: []model.Package{candidate},
+	}
+	db := model.Database{
+		Release: "1",
+		ABI:     "test-abi-1",
+		Packages: map[string]model.InstalledPackage{
+			"demo": {
+				Name: "demo", Version: "1.0.0", Revision: candidate.Revision,
+				ABI: "test-abi-1", Architecture: candidate.Architecture,
+				Format: candidate.Format, Checksum: candidate.SHA256, Explicit: true,
+			},
+		},
+	}
+
+	plan, err := m.resolve(idx, db, nil, true)
+	if err != nil {
+		t.Fatalf("resolve ABI-only release upgrade: %v", err)
+	}
+	if len(plan.Packages) != 1 || plan.Packages[0].Name != "demo" {
+		t.Fatalf("upgrade plan = %#v, want demo to be reinstalled for the new ABI", plan.Packages)
+	}
+}
