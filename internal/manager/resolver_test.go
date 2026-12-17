@@ -103,3 +103,37 @@ func TestResolveRejectsConflictingConstraintsThroughProvideAlias(t *testing.T) {
 		t.Fatal("expected resolver to reject incompatible constraints on a package selected through its name and Provide alias")
 	}
 }
+
+
+func TestResolveCombinesConstraintsAcrossProvideAlias(t *testing.T) {
+	m := New(true, "x86_64")
+	app := packageForResolver("app", "1.0.0")
+	// The direct package constraint is visited first. The alias lookup would
+	// otherwise choose 2.5.0, even though 1.5.0 satisfies both requirements.
+	app.Dependencies = []model.Dependency{"provider<2.0", "virtual>=1.0"}
+
+	oldProvider := packageForResolver("provider", "1.5.0")
+	oldProvider.Provides = []string{"virtual"}
+	newProvider := packageForResolver("provider", "2.5.0")
+	newProvider.Provides = []string{"virtual"}
+
+	idx := model.Index{
+		Release: "1",
+		Channel: "stable",
+		ABI:     "test-abi-1",
+		Packages: []model.Package{app, oldProvider, newProvider},
+	}
+	db := model.Database{
+		Release:  "1",
+		ABI:      "test-abi-1",
+		Packages: map[string]model.InstalledPackage{},
+	}
+
+	plan, err := m.resolve(idx, db, []string{"app"}, false)
+	if err != nil {
+		t.Fatalf("resolve compatible constraints through provider alias: %v", err)
+	}
+	if len(plan.Packages) != 2 || plan.Packages[1].Name != "provider" || plan.Packages[1].Version != "1.5.0" {
+		t.Fatalf("resolved packages = %#v, want app and provider 1.5.0", plan.Packages)
+	}
+}
