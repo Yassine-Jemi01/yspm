@@ -260,3 +260,32 @@ func TestResolveDropsSupersededProviderConstraintsBeforeRebuildingGraph(t *testi
 		t.Fatalf("resolved plan = %#v, want app, provider 1.5.0, runtime 1.5.0", got)
 	}
 }
+
+
+func TestResolveDoesNotIgnoreConflictWithRequestedButAlreadyInstalledPackage(t *testing.T) {
+	m := New(true, "x86_64")
+	app := packageForResolver("app", "1.0.0")
+	app.Conflicts = []string{"provider"}
+	provider := packageForResolver("provider", "1.0.0")
+	idx := model.Index{
+		Release: "1",
+		Channel: "stable",
+		ABI:     "test-abi-1",
+		Packages: []model.Package{app, provider},
+	}
+	db := model.Database{
+		Release: "1",
+		ABI:     "test-abi-1",
+		Packages: map[string]model.InstalledPackage{
+			"provider": {
+				Name: "provider", Version: "1.0.0", Revision: provider.Revision,
+				ABI: provider.ABI, Architecture: provider.Architecture,
+				Format: provider.Format, Checksum: provider.SHA256,
+			},
+		},
+	}
+
+	if _, err := m.resolve(idx, db, []string{"app", "provider"}, false); err == nil {
+		t.Fatal("expected conflict with already-installed requested package to be rejected")
+	}
+}
