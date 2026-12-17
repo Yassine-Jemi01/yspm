@@ -184,7 +184,7 @@ func TestExtractZipRejectsCorruptEntryCRC(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	centralDirectory := []byte("PK\\x01\\x02")
+	centralDirectory := []byte("PK\x01\x02")
 	offset := bytes.Index(archive, centralDirectory)
 	if offset < 0 || offset+20 > len(archive) {
 		t.Fatal("ZIP central directory entry not found")
