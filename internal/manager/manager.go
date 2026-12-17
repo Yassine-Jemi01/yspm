@@ -714,14 +714,28 @@ func (m *Manager) commitPackage(sp stagedPackage,db model.Database,rb *transacti
 			}
 		}else if !os.IsNotExist(err){return err}
 		if err:=os.Rename(src,target);err!=nil{
-			if copyErr:=copyNode(src,target);copyErr!=nil{return copyErr}
-			if removeErr:=os.RemoveAll(src);removeErr!=nil {
-				cleanupErr:=os.RemoveAll(target)
-				if cleanupErr!=nil{return errors.Join(fmt.Errorf("remove staged source %s: %w",src,removeErr),fmt.Errorf("clean incomplete destination %s: %w",target,cleanupErr))}
-				return fmt.Errorf("remove staged source %s after copy: %w",src,removeErr)
-			}
+			if copyErr:=copyNodeFallback(src,target,copyNode);copyErr!=nil{return copyErr}
 		}
 		rb.entries=append(rb.entries,rollbackEntry{target:target})
+	}
+	return nil
+}
+
+func copyNodeFallback(src, dst string, copy func(string, string) error) error {
+	if err := copy(src, dst); err != nil {
+		if cleanupErr := os.RemoveAll(dst); cleanupErr != nil {
+			return errors.Join(err, fmt.Errorf("clean incomplete destination %s: %w", dst, cleanupErr))
+		}
+		return err
+	}
+	if err := os.RemoveAll(src); err != nil {
+		if cleanupErr := os.RemoveAll(dst); cleanupErr != nil {
+			return errors.Join(
+				fmt.Errorf("remove staged source %s after copy: %w", src, err),
+				fmt.Errorf("clean copied destination %s: %w", dst, cleanupErr),
+			)
+		}
+		return fmt.Errorf("remove staged source %s after copy: %w", src, err)
 	}
 	return nil
 }
