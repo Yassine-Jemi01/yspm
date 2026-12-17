@@ -671,8 +671,8 @@ func (m *Manager) RemoveMany(names []string,yes,autoSnapshot bool)error{
 		for _,name:=range names{
 			p:=db.Packages[name]
 			if p.Format==repo.HardcorePackageFormat {
-				if err:=m.runInstalledHook(p,"uninstall");err!=nil{return m.finishFailed(tx,err)}
-			} else if err:=m.runInstalledHook(p,"preremove");err!=nil{return m.finishFailed(tx,err)}
+				if err:=m.runRemovalHook(tx,rb,p,"uninstall");err!=nil{return err}
+			} else if err:=m.runRemovalHook(tx,rb,p,"preremove");err!=nil{return err}
 			if err:=RemovePackageFiles(m,p,rb);err!=nil{return m.finishFailedWithRollback(tx, rb, err)}
 			if err:=DisableServices(m,p.Services);err!=nil{return m.finishFailedWithRollback(tx, rb, err)}
 			if p.Format!=repo.HardcorePackageFormat {
@@ -683,6 +683,13 @@ func (m *Manager) RemoveMany(names []string,yes,autoSnapshot bool)error{
 		if err:=store.SaveDBFor(m.User,db);err!=nil{return m.finishFailedWithRollback(tx, rb, err)}
 				return m.finishCommitted(tx, rb.finalize())
 	})
+}
+
+func (m *Manager) runRemovalHook(tx model.Transaction, rb *transactionRollback, p model.InstalledPackage, name string) error {
+	if err := m.runInstalledHook(p, name); err != nil {
+		return m.finishFailedWithRollback(tx, rb, err)
+	}
+	return nil
 }
 
 func (m *Manager) runInstalledHook(p model.InstalledPackage,name string) error {
