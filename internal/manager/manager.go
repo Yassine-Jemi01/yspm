@@ -533,7 +533,19 @@ func (m *Manager) commitPackage(sp stagedPackage,db model.Database,rb *transacti
 				if old,ok:=findPreviousConfigHash(db,e.Path);ok&&currentHash==old{
 					backup:=filepath.Join(sp.Stage,".backup",rel);if err:=os.MkdirAll(filepath.Dir(backup),0o755);err!=nil{return err};if err:=os.Rename(target,backup);err!=nil{return err};rb.entries=append(rb.entries,rollbackEntry{target:target,backup:backup})
 				}else{
-					dist:=target+".yspm-dist";if err:=os.RemoveAll(dist);err!=nil{return err};if err:=copyNode(src,dist);err!=nil{return err};continue
+					dist:=target+".yspm-dist"
+					distStage:=filepath.Join(sp.Stage,".yspm-dist",rel)
+					if err:=os.MkdirAll(filepath.Dir(distStage),0o755);err!=nil{return err}
+					if err:=copyNode(src,distStage);err!=nil{return err}
+					distBackup:=filepath.Join(sp.Stage,".backup-yspm-dist",rel)
+					if _,err:=os.Lstat(dist);err==nil{
+						if err:=os.MkdirAll(filepath.Dir(distBackup),0o755);err!=nil{return err}
+						if err:=os.Rename(dist,distBackup);err!=nil{return err}
+						rb.entries=append(rb.entries,rollbackEntry{target:dist,backup:distBackup})
+					}else if !os.IsNotExist(err){return err}
+					if err:=os.Rename(distStage,dist);err!=nil{return err}
+					rb.entries=append(rb.entries,rollbackEntry{target:dist})
+					continue
 				}
 			}else{
 				backup:=filepath.Join(sp.Stage,".backup",rel);if err:=os.MkdirAll(filepath.Dir(backup),0o755);err!=nil{return err};if err:=os.Rename(target,backup);err!=nil{return err};rb.entries=append(rb.entries,rollbackEntry{target:target,backup:backup})
