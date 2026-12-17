@@ -77,4 +77,10 @@ func TestReadPackageMetadataRejectsCorruptGzipTrailer(t *testing.T) {
 	if _, err := ReadPackageMetadata(archive); err == nil {
 		t.Fatal("expected metadata reader to reject a corrupt gzip trailer")
 	}
+	if _, err := ReadPackageData(archive); err == nil {
+		t.Fatal("expected package data reader to reject a corrupt gzip trailer")
+	}
+	if _, err := ListPackageFiles(archive); err == nil {
+		t.Fatal("expected package file-list reader to reject a corrupt gzip trailer")
+	}
 }
