@@ -592,17 +592,24 @@ func filesystemManifest(root string) ([]model.FileEntry, error) {
 		if info.Mode()&os.ModeSymlink != 0 {
 			e.Type = "symlink"
 			target, err := os.Readlink(path)
-			if err != nil { return err }
+			if err != nil {
+				return err
+			}
+			if err := safeSymlinkTarget(e.Path, target); err != nil {
+				return fmt.Errorf("unsafe package symlink %q: %w", e.Path, err)
+			}
 			e.LinkTarget = target
 		} else if info.IsDir() {
 			e.Type = "dir"
 		} else if info.Mode().IsRegular() {
 			e.Type = "file"
 			h, err := fileSHA256(path)
-			if err != nil { return err }
+			if err != nil {
+				return err
+			}
 			e.SHA256 = h
 		} else {
-			return nil
+			return fmt.Errorf("unsupported package file type %s: %s", info.Mode().Type(), path)
 		}
 		out = append(out, e)
 		return nil
