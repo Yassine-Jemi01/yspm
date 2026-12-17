@@ -158,7 +158,6 @@ func TestExtractZipRejectsDuplicateNamesBeforeWriting(t *testing.T) {
 	}
 }
 
-
 func TestExtractZipRejectsCorruptEntryCRC(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "corrupt-crc.zip")
 	file, err := os.Create(path)
