@@ -243,57 +243,180 @@ func (m *Manager) runTransaction(action string,requested []string,yes,upgrade,au
 	})
 }
 
-func (m *Manager) resolve(idx model.Index,db model.Database,requested []string,upgrade bool)(resolvedPlan,error){
-	chosen:=map[string]model.Package{};constraints:=map[string][]string{};packageConstraints:=map[string][]string{}
-	providerByRequest:=map[string]string{}
-	roots:=append([]string(nil),requested...)
-	queue:=append([]string(nil),roots...)
-	if upgrade{for name,installed:=range db.Packages{candidate,e:=m.findSatisfying(name,"",idx);if e==nil&&packageNeedsUpgrade(candidate,installed,idx){queue=append(queue,name);roots=append(roots,name)}}}
-	seen:=map[string]bool{}
-	for len(queue)>0{
-		expr:=queue[0];queue=queue[1:]
-		r:=parseDependency(expr)
-		key:=r.Name+"@"+r.Arch;constraints[key]=append(constraints[key],r.Op+r.Version)
-		if seen[expr]{continue};seen[expr]=true
-		p,e:=m.chooseWithConstraints(r, constraints[key], idx);if e!=nil{return resolvedPlan{},fmt.Errorf("resolve %q: %w",expr,e)}
-		packageKey:=p.Name+":"+p.Architecture;packageConstraints[packageKey]=append(packageConstraints[packageKey],constraints[r.Name+"@"+r.Arch]...);if !allSatisfied(p.Version,packageConstraints[packageKey]){resolved,resolveErr:=m.chooseWithConstraints(dependencyRequest{Name:p.Name,Arch:p.Architecture},packageConstraints[packageKey],idx);if resolveErr!=nil{return resolvedPlan{},fmt.Errorf("conflicting dependency constraints for %s (%s): %w",p.Name,strings.Join(packageConstraints[packageKey],", "),resolveErr)};p=resolved};chosen[packageKey]=p
-		providerByRequest[key]=packageKey
-		for _,d:=range p.Dependencies{queue=append(queue,string(d))}
-		queue = append(queue, p.SharedRequires...)
+func (m *Manager) resolve(idx model.Index, db model.Database, requested []string, upgrade bool) (resolvedPlan, error) {
+	roots := append([]string(nil), requested...)
+	if upgrade {
+		var upgradeNames []string
+		for name, installed := range db.Packages {
+			candidate, err := m.findSatisfying(name, "", idx)
+			if err == nil && packageNeedsUpgrade(candidate, installed, idx) {
+				upgradeNames = append(upgradeNames, name)
+			}
+		}
+		sort.Strings(upgradeNames)
+		roots = append(roots, upgradeNames...)
 	}
-	// A provider may be reselected after another dependency adds a
-	// constraint. Dependencies queued by the superseded version must not
-	// leak into the final transaction plan.
-	reachable:=map[string]bool{}
-	var visit func(string) error
-	visit=func(expr string) error {
-		r:=parseDependency(expr)
-		key:=r.Name+"@"+r.Arch
-		packageKey,ok:=providerByRequest[key]
-		if !ok { return fmt.Errorf("dependency %q has no selected provider",expr) }
-		if reachable[packageKey] { return nil }
-		p,ok:=chosen[packageKey]
-		if !ok { return fmt.Errorf("dependency %q selected missing package %s",expr,packageKey) }
-		reachable[packageKey]=true
-		for _,dependency:=range p.Dependencies { if err:=visit(string(dependency));err!=nil{return err} }
-		for _,dependency:=range p.SharedRequires { if err:=visit(dependency);err!=nil{return err} }
-		return nil
+
+	selected := map[string]model.Package{}
+	const maxResolverPasses = 1024
+	for pass := 0; pass < maxResolverPasses; pass++ {
+		queue := append([]string(nil), roots...)
+		selectedKeys := make([]string, 0, len(selected))
+		for key := range selected {
+			selectedKeys = append(selectedKeys, key)
+		}
+		sort.Strings(selectedKeys)
+		for _, key := range selectedKeys {
+			p := selected[key]
+			for _, dependency := range p.Dependencies {
+				queue = append(queue, string(dependency))
+			}
+			queue = append(queue, p.SharedRequires...)
+		}
+
+		constraints := map[string][]string{}
+		packageConstraints := map[string][]string{}
+		providerByRequest := map[string]string{}
+		nextSelected := map[string]model.Package{}
+		seen := map[string]bool{}
+		var resolutionErr error
+
+		for len(queue) > 0 {
+			expr := queue[0]
+			queue = queue[1:]
+			r := parseDependency(expr)
+			requestKey := r.Name + "@" + r.Arch
+			constraints[requestKey] = append(constraints[requestKey], r.Op+r.Version)
+			if seen[expr] {
+				continue
+			}
+			seen[expr] = true
+
+			p, err := m.chooseWithConstraints(r, constraints[requestKey], idx)
+			if err != nil {
+				if resolutionErr == nil {
+					resolutionErr = fmt.Errorf("resolve %q: %w", expr, err)
+				}
+				continue
+			}
+
+			packageKey := p.Name + ":" + p.Architecture
+			packageConstraints[packageKey] = append(packageConstraints[packageKey], constraints[requestKey]...)
+			if !allSatisfied(p.Version, packageConstraints[packageKey]) {
+				resolved, resolveErr := m.chooseWithConstraints(
+					dependencyRequest{Name: p.Name, Arch: p.Architecture},
+					packageConstraints[packageKey],
+					idx,
+				)
+				if resolveErr != nil {
+					if resolutionErr == nil {
+						resolutionErr = fmt.Errorf(
+							"conflicting dependency constraints for %s (%s): %w",
+							p.Name, strings.Join(packageConstraints[packageKey], ", "), resolveErr,
+						)
+					}
+					continue
+				}
+				p = resolved
+			}
+
+			nextSelected[packageKey] = p
+			providerByRequest[requestKey] = packageKey
+		}
+
+		// Rebuild the graph whenever a selected package changes. This drops
+		// dependencies and constraints contributed by superseded versions
+		// before they can poison the next resolution pass.
+		if !samePackageSelections(selected, nextSelected) {
+			selected = nextSelected
+			continue
+		}
+		if resolutionErr != nil {
+			return resolvedPlan{}, resolutionErr
+		}
+
+		reachable := map[string]bool{}
+		var visit func(string) error
+		visit = func(expr string) error {
+			r := parseDependency(expr)
+			requestKey := r.Name + "@" + r.Arch
+			packageKey, ok := providerByRequest[requestKey]
+			if !ok {
+				return fmt.Errorf("dependency %q has no selected provider", expr)
+			}
+			if reachable[packageKey] {
+				return nil
+			}
+			p, ok := selected[packageKey]
+			if !ok {
+				return fmt.Errorf("dependency %q selected missing package %s", expr, packageKey)
+			}
+			reachable[packageKey] = true
+			for _, dependency := range p.Dependencies {
+				if err := visit(string(dependency)); err != nil {
+					return err
+				}
+			}
+			for _, dependency := range p.SharedRequires {
+				if err := visit(dependency); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+		for _, root := range roots {
+			if err := visit(root); err != nil {
+				return resolvedPlan{}, err
+			}
+		}
+
+		var packages []model.Package
+		for packageKey, p := range selected {
+			if !reachable[packageKey] {
+				continue
+			}
+			current, installed := db.Packages[p.Name]
+			if !installed || packageNeedsUpgrade(p, current, idx) {
+				packages = append(packages, p)
+			}
+		}
+		sort.Slice(packages, func(i, j int) bool { return packages[i].Name < packages[j].Name })
+		for _, p := range packages {
+			for _, conflict := range p.Conflicts {
+				if _, installed := db.Packages[conflict]; installed &&
+					!containsName(requested, conflict) && !containsString(p.Replaces, conflict) {
+					return resolvedPlan{}, fmt.Errorf("%s conflicts with installed package %s", p.Name, conflict)
+				}
+				for _, other := range packages {
+					if other.Name == conflict {
+						return resolvedPlan{}, fmt.Errorf("%s conflicts with %s in transaction", p.Name, conflict)
+					}
+				}
+			}
+		}
+		return resolvedPlan{Packages: packages, Requested: requested}, nil
 	}
-	for _,root:=range roots { if err:=visit(root);err!=nil{return resolvedPlan{},err} }
-	var pkgs []model.Package
-	for packageKey,p:=range chosen{
-		if !reachable[packageKey] { continue }
-		current,ok:=db.Packages[p.Name]
-		if !ok||packageNeedsUpgrade(p,current,idx){pkgs=append(pkgs,p)}
+	return resolvedPlan{}, fmt.Errorf("dependency resolution did not converge after %d passes", maxResolverPasses)
+}
+
+func samePackageSelections(a, b map[string]model.Package) bool {
+	if len(a) != len(b) {
+		return false
 	}
-	sort.Slice(pkgs,func(i,j int)bool{return pkgs[i].Name<pkgs[j].Name})
-	for _,p:=range pkgs{
-		for _,c:=range p.Conflicts{
-			if _,ok:=db.Packages[c];ok&&!containsName(requested,c)&&!containsString(p.Replaces,c){return resolvedPlan{},fmt.Errorf("%s conflicts with installed package %s",p.Name,c)}
-			for _,q:=range pkgs{if q.Name==c{return resolvedPlan{},fmt.Errorf("%s conflicts with %s in transaction",p.Name,c)}}
+	for key, left := range a {
+		right, ok := b[key]
+		if !ok ||
+			left.Name != right.Name ||
+			left.Architecture != right.Architecture ||
+			left.Version != right.Version ||
+			left.Revision != right.Revision ||
+			left.ABI != right.ABI ||
+			left.Format != right.Format ||
+			left.SHA256 != right.SHA256 {
+			return false
 		}
 	}
-	return resolvedPlan{Packages:pkgs,Requested:requested},nil
+	return true
 }
 
 func packageNeedsUpgrade(candidate model.Package, installed model.InstalledPackage, idx model.Index) bool {
