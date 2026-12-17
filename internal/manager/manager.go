@@ -52,7 +52,11 @@ func New(user bool, arch string) *Manager {
 	} else {
 		arch = config.NormalizeArch(arch)
 	}
-	return &Manager{User: user, Paths: p, repository: config.RepositoryURL(), arch: arch, initErr: err}
+	repository := config.RepositoryURL()
+	if db, loadErr := store.LoadDBFor(user); loadErr == nil && db.Release != "" {
+		repository = config.ReleaseRepositoryURL(db.Release)
+	}
+	return &Manager{User: user, Paths: p, repository: repository, arch: arch, initErr: err}
 }
 
 func (m *Manager) requirePrivileges(op string) error {
@@ -1076,7 +1080,12 @@ func (m *Manager) UpgradeRelease(release string, yes, autoSnapshot bool) error {
 		}
 		oldRepo := m.repository
 		m.repository = source
-		defer func() { m.repository = oldRepo }()
+		restoreRepository := true
+		defer func() {
+			if restoreRepository {
+				m.repository = oldRepo
+			}
+		}()
 
 		plan, err := m.resolve(idx, db, nil, true)
 		if err != nil {
@@ -1119,6 +1128,9 @@ func (m *Manager) UpgradeRelease(release string, yes, autoSnapshot bool) error {
 		if err := store.SaveDBFor(m.User, db); err != nil {
 			return m.finishFailedWithRollback(tx, rb, err)
 		}
+		// The release is committed. Keep this Manager on the new repository;
+		// future Manager instances derive the same URL from the database release.
+		restoreRepository = false
 		cleanupErr := rb.finalize()
 		statusErr := m.finishSuccess(tx)
 		cacheErr := repo.CacheFetchedIndexFor(rawIndex, signature, m.User)
