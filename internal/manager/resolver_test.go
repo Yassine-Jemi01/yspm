@@ -217,3 +217,46 @@ func TestResolveUpgradeReinstallsPackageWhenABIChanges(t *testing.T) {
 		t.Fatalf("upgrade plan = %#v, want demo to be reinstalled for the new ABI", plan.Packages)
 	}
 }
+
+
+func TestResolveDropsSupersededProviderConstraintsBeforeRebuildingGraph(t *testing.T) {
+	m := New(true, "x86_64")
+	app := packageForResolver("app", "1.0.0")
+	// The alias can initially select provider 2.5.0, but the direct name
+	// constraint requires provider 1.5.0. Their runtime requirements are
+	// mutually exclusive, so only the final provider's constraint may remain.
+	app.Dependencies = []model.Dependency{"virtual>=1.0", "provider<2.0"}
+
+	oldProvider := packageForResolver("provider", "1.5.0")
+	oldProvider.Provides = []string{"virtual"}
+	oldProvider.Dependencies = []model.Dependency{"runtime<2.0"}
+	newProvider := packageForResolver("provider", "2.5.0")
+	newProvider.Provides = []string{"virtual"}
+	newProvider.Dependencies = []model.Dependency{"runtime>=2.0"}
+
+	oldRuntime := packageForResolver("runtime", "1.5.0")
+	newRuntime := packageForResolver("runtime", "2.5.0")
+	idx := model.Index{
+		Release: "1",
+		Channel: "stable",
+		ABI:     "test-abi-1",
+		Packages: []model.Package{app, oldProvider, newProvider, oldRuntime, newRuntime},
+	}
+	db := model.Database{
+		Release:  "1",
+		ABI:      "test-abi-1",
+		Packages: map[string]model.InstalledPackage{},
+	}
+
+	plan, err := m.resolve(idx, db, []string{"app"}, false)
+	if err != nil {
+		t.Fatalf("resolve with superseded provider constraints: %v", err)
+	}
+	got := make(map[string]string, len(plan.Packages))
+	for _, p := range plan.Packages {
+		got[p.Name] = p.Version
+	}
+	if got["provider"] != "1.5.0" || got["runtime"] != "1.5.0" || len(got) != 3 {
+		t.Fatalf("resolved plan = %#v, want app, provider 1.5.0, runtime 1.5.0", got)
+	}
+}
