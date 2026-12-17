@@ -29,7 +29,7 @@ func releaseFixtureHash(data []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func newReleaseUpgradeFixture(t *testing.T, postinstall string) (*Manager, string, string, string) {
+func newReleaseUpgradeFixture(t *testing.T, postinstall string) (*Manager, string, string, []byte) {
 	t.Helper()
 	workspace := t.TempDir()
 	home := filepath.Join(workspace, "root")
