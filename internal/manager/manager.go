@@ -518,7 +518,7 @@ func (m *Manager) commitPackage(sp stagedPackage,db model.Database,rb *transacti
 		if e.Type=="dir"{continue}
 		rel:=filepath.Clean(filepath.FromSlash(e.Path));if filepath.IsAbs(rel)||rel==".."||strings.HasPrefix(rel,".."+string(os.PathSeparator)){return fmt.Errorf("unsafe package path %q",e.Path)}
 		src:=filepath.Join(sp.Stage,rel);target:=filepath.Join(m.Paths.Root,rel)
-		if !pathutil.Within(m.Paths.Root,target){return fmt.Errorf("package path escapes root: %s",e.Path)}
+		if !pathutil.WithinResolved(m.Paths.Root,target){return fmt.Errorf("package path escapes root through a symlink: %s",e.Path)}
 		if err:=os.MkdirAll(filepath.Dir(target),0o755);err!=nil{return err}
 		if _,err:=os.Lstat(target);err==nil{
 			if _,ok:=ownerForPath(db,e.Path);!ok&&!isConfig(sp.Pkg,e.Path){
