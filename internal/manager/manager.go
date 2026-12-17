@@ -714,27 +714,24 @@ func (m *Manager) commitPackage(sp stagedPackage,db model.Database,rb *transacti
 			}
 		}else if !os.IsNotExist(err){return err}
 		if err:=os.Rename(src,target);err!=nil{
-			if copyErr:=copyNodeFallback(src,target,copyNode);copyErr!=nil{return copyErr}
+			if copyErr:=copyNodeFallback(src,target,copyNode,os.RemoveAll);copyErr!=nil{return copyErr}
 		}
 		rb.entries=append(rb.entries,rollbackEntry{target:target})
 	}
 	return nil
 }
 
-func copyNodeFallback(src, dst string, copy func(string, string) error) error {
+func copyNodeFallback(src, dst string, copy func(string, string) error, remove func(string) error) error {
 	if err := copy(src, dst); err != nil {
 		if cleanupErr := os.RemoveAll(dst); cleanupErr != nil {
 			return errors.Join(err, fmt.Errorf("clean incomplete destination %s: %w", dst, cleanupErr))
 		}
 		return err
 	}
-	if err := os.RemoveAll(src); err != nil {
-		if cleanupErr := os.RemoveAll(dst); cleanupErr != nil {
-			return errors.Join(
-				fmt.Errorf("remove staged source %s after copy: %w", src, err),
-				fmt.Errorf("clean copied destination %s: %w", dst, cleanupErr),
-			)
-		}
+	// Keep the complete destination if source cleanup fails. RemoveAll may
+	// already have removed part of a directory, so deleting the copy could
+	// turn a recoverable duplicate into data loss.
+	if err := remove(src); err != nil {
 		return fmt.Errorf("remove staged source %s after copy: %w", src, err)
 	}
 	return nil
