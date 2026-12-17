@@ -37,6 +37,7 @@ type boundedPackageTarReader struct {
 	tar      *tar.Reader
 	entries  int
 	expanded int64
+	seenPaths map[string]bool
 }
 
 func openPackageTarReader(path string) (*boundedPackageTarReader, error) {
@@ -54,7 +55,7 @@ func openPackageTarReader(path string) (*boundedPackageTarReader, error) {
 	}
 	limited := &io.LimitedReader{R: gr, N: maxTarStreamBytes + 1}
 	return &boundedPackageTarReader{
-		file: file, gzip: gr, limited: limited, tar: tar.NewReader(limited),
+		file: file, gzip: gr, limited: limited, tar: tar.NewReader(limited), seenPaths: make(map[string]bool),
 	}, nil
 }
 
@@ -80,6 +81,10 @@ func (r *boundedPackageTarReader) Next() (*tar.Header, error) {
 	if err != nil {
 		return nil, err
 	}
+	if r.seenPaths[name] {
+		return nil, fmt.Errorf("duplicate package archive path %q", name)
+	}
+	r.seenPaths[name] = true
 	switch header.Typeflag {
 	case tar.TypeReg:
 		if r.expanded > maxTarExpandedBytes-header.Size {
@@ -188,7 +193,13 @@ func ReadPackageData(path string) (out PackageData, retErr error) {
 			break
 		}
 		switch {
-		case h.Name == "metadata.json" && (h.Typeflag == tar.TypeReg):
+		case h.Name == "metadata.json":
+			if h.Typeflag != tar.TypeReg {
+				return PackageData{}, errors.New("metadata.json must be a regular file")
+			}
+			if metadataSeen {
+				return PackageData{}, errors.New("package contains duplicate metadata.json entries")
+			}
 			data, err := io.ReadAll(io.LimitReader(r.tar, (64<<20)+1))
 			if err != nil {
 				return PackageData{}, err
