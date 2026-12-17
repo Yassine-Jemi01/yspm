@@ -249,8 +249,10 @@ func (m *Manager) runTransaction(action string,requested []string,yes,upgrade,au
 
 func (m *Manager) resolve(idx model.Index,db model.Database,requested []string,upgrade bool)(resolvedPlan,error){
 	chosen:=map[string]model.Package{};constraints:=map[string][]string{};packageConstraints:=map[string][]string{}
-	queue:=append([]string(nil),requested...)
-	if upgrade{for name,installed:=range db.Packages{candidate,e:=m.findSatisfying(name,"",idx);if e==nil&&(compareVersion(candidate.Version,installed.Version)>0||candidate.Revision>installed.Revision){queue=append(queue,name)}}}
+	providerByRequest:=map[string]string{}
+	roots:=append([]string(nil),requested...)
+	queue:=append([]string(nil),roots...)
+	if upgrade{for name,installed:=range db.Packages{candidate,e:=m.findSatisfying(name,"",idx);if e==nil&&(compareVersion(candidate.Version,installed.Version)>0||candidate.Revision>installed.Revision){queue=append(queue,name);roots=append(roots,name)}}}
 	seen:=map[string]bool{}
 	for len(queue)>0{
 		expr:=queue[0];queue=queue[1:]
@@ -259,11 +261,32 @@ func (m *Manager) resolve(idx model.Index,db model.Database,requested []string,u
 		if seen[expr]{continue};seen[expr]=true
 		p,e:=m.chooseWithConstraints(r, constraints[key], idx);if e!=nil{return resolvedPlan{},fmt.Errorf("resolve %q: %w",expr,e)}
 		packageKey:=p.Name+":"+p.Architecture;packageConstraints[packageKey]=append(packageConstraints[packageKey],constraints[r.Name+"@"+r.Arch]...);if !allSatisfied(p.Version,packageConstraints[packageKey]){resolved,resolveErr:=m.chooseWithConstraints(dependencyRequest{Name:p.Name,Arch:p.Architecture},packageConstraints[packageKey],idx);if resolveErr!=nil{return resolvedPlan{},fmt.Errorf("conflicting dependency constraints for %s (%s): %w",p.Name,strings.Join(packageConstraints[packageKey],", "),resolveErr)};p=resolved};chosen[packageKey]=p
+		providerByRequest[key]=packageKey
 		for _,d:=range p.Dependencies{queue=append(queue,string(d))}
 		queue = append(queue, p.SharedRequires...)
 	}
+	// A provider may be reselected after another dependency adds a
+	// constraint. Dependencies queued by the superseded version must not
+	// leak into the final transaction plan.
+	reachable:=map[string]bool{}
+	var visit func(string) error
+	visit=func(expr string) error {
+		r:=parseDependency(expr)
+		key:=r.Name+"@"+r.Arch
+		packageKey,ok:=providerByRequest[key]
+		if !ok { return fmt.Errorf("dependency %q has no selected provider",expr) }
+		if reachable[packageKey] { return nil }
+		p,ok:=chosen[packageKey]
+		if !ok { return fmt.Errorf("dependency %q selected missing package %s",expr,packageKey) }
+		reachable[packageKey]=true
+		for _,dependency:=range p.Dependencies { if err:=visit(string(dependency));err!=nil{return err} }
+		for _,dependency:=range p.SharedRequires { if err:=visit(dependency);err!=nil{return err} }
+		return nil
+	}
+	for _,root:=range roots { if err:=visit(root);err!=nil{return resolvedPlan{},err} }
 	var pkgs []model.Package
-	for _,p:=range chosen{
+	for packageKey,p:=range chosen{
+		if !reachable[packageKey] { continue }
 		current,ok:=db.Packages[p.Name]
 		if !ok||compareVersion(p.Version,current.Version)>0||p.Revision>current.Revision{pkgs=append(pkgs,p)}
 	}
