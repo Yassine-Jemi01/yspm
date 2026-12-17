@@ -707,40 +707,90 @@ func (m *Manager) runScript(sp stagedPackage,name string)error{
 	out,err:=cmd.CombinedOutput();if err!=nil{return fmt.Errorf("%s hook for %s failed: %w: %s",name,sp.Pkg.Name,err,strings.TrimSpace(string(out)))};return nil
 }
 
-func (m *Manager) RemoveMany(names []string,yes,autoSnapshot bool)error{
-	if err:=m.requirePrivileges("remove");err!=nil{return err}
-	return withLock(m.Paths.State,func()error{
-		db,err:=store.LoadDBFor(m.User);if err!=nil{return err}
-		idx,err:=m.index();if err!=nil{return err}
-		if db.Release!=""&&db.Release!=idx.Release{return fmt.Errorf("installed release %s differs from repository %s",db.Release,idx.Release)}
-		if config.IsHardcoreRepository(){if _,err:=m.syncLegacyPackages(&db);err!=nil{return err}}
-		for _,name:=range names{if _,ok:=db.Packages[name];!ok{return fmt.Errorf("package %q is not installed",name)}}
-		for _,name:=range names{
-			for otherName,other:=range db.Packages{if otherName==name||containsName(names,otherName){continue};if dependsOn(other.Dependencies,name){return fmt.Errorf("cannot remove %q: installed package %q depends on it",name,otherName)}}
-		}
-		if !yes{fmt.Printf("Remove %s? [y/N] ",strings.Join(names,", "));if !confirm(""){fmt.Println("Aborted.");return nil}}
-		if autoSnapshot && !m.User {
-			if _, err := CreateSnapshot(m); err != nil {
-				return fmt.Errorf("create pre-removal snapshot: %w", err)
-			}
-		}
-		tx, err := m.startTransaction("remove",names,""); if err != nil { return err }
-		rb:=&transactionRollback{}
-		for _,name:=range names{
-			p:=db.Packages[name]
-			if p.Format==repo.HardcorePackageFormat {
-				if err:=m.runRemovalHook(tx,rb,p,"uninstall");err!=nil{return err}
-			} else if err:=m.runRemovalHook(tx,rb,p,"preremove");err!=nil{return err}
-			if err:=RemovePackageFiles(m,p,rb);err!=nil{return m.finishFailedWithRollback(tx, rb, err)}
-			if err:=DisableServices(m,p.Services);err!=nil{return m.finishFailedWithRollback(tx, rb, err)}
-			if p.Format!=repo.HardcorePackageFormat {
-				if err:=m.runInstalledHook(p,"postremove");err!=nil{return m.finishFailedWithRollback(tx, rb, err)}
-			}
-			delete(db.Packages,name)
-		}
-		if err:=store.SaveDBFor(m.User,db);err!=nil{return m.finishFailedWithRollback(tx, rb, err)}
-				return m.finishCommitted(tx, rb.finalize())
+func (m *Manager) RemoveMany(names []string, yes, autoSnapshot bool) error {
+	if err := m.requirePrivileges("remove"); err != nil {
+		return err
+	}
+	return withLock(m.Paths.State, func() error {
+		return m.removeManyLocked(names, yes, autoSnapshot)
 	})
+}
+
+func (m *Manager) removeManyLocked(names []string, yes, autoSnapshot bool) error {
+	db, err := store.LoadDBFor(m.User)
+	if err != nil {
+		return err
+	}
+	idx, err := m.index()
+	if err != nil {
+		return err
+	}
+	if db.Release != "" && db.Release != idx.Release {
+		return fmt.Errorf("installed release %s differs from repository %s", db.Release, idx.Release)
+	}
+	if config.IsHardcoreRepository() {
+		if _, err := m.syncLegacyPackages(&db); err != nil {
+			return err
+		}
+	}
+	for _, name := range names {
+		if _, ok := db.Packages[name]; !ok {
+			return fmt.Errorf("package %q is not installed", name)
+		}
+	}
+	for _, name := range names {
+		for otherName, other := range db.Packages {
+			if otherName == name || containsName(names, otherName) {
+				continue
+			}
+			if dependsOn(other.Dependencies, name) {
+				return fmt.Errorf("cannot remove %q: installed package %q depends on it", name, otherName)
+			}
+		}
+	}
+	if !yes {
+		fmt.Printf("Remove %s? [y/N] ", strings.Join(names, ", "))
+		if !confirm("") {
+			fmt.Println("Aborted.")
+			return nil
+		}
+	}
+	if autoSnapshot && !m.User {
+		if _, err := CreateSnapshot(m); err != nil {
+			return fmt.Errorf("create pre-removal snapshot: %w", err)
+		}
+	}
+	tx, err := m.startTransaction("remove", names, "")
+	if err != nil {
+		return err
+	}
+	rb := &transactionRollback{}
+	for _, name := range names {
+		p := db.Packages[name]
+		if p.Format == repo.HardcorePackageFormat {
+			if err := m.runRemovalHook(tx, rb, p, "uninstall"); err != nil {
+				return err
+			}
+		} else if err := m.runRemovalHook(tx, rb, p, "preremove"); err != nil {
+			return err
+		}
+		if err := RemovePackageFiles(m, p, rb); err != nil {
+			return m.finishFailedWithRollback(tx, rb, err)
+		}
+		if err := DisableServices(m, p.Services); err != nil {
+			return m.finishFailedWithRollback(tx, rb, err)
+		}
+		if p.Format != repo.HardcorePackageFormat {
+			if err := m.runInstalledHook(p, "postremove"); err != nil {
+				return m.finishFailedWithRollback(tx, rb, err)
+			}
+		}
+		delete(db.Packages, name)
+	}
+	if err := store.SaveDBFor(m.User, db); err != nil {
+		return m.finishFailedWithRollback(tx, rb, err)
+	}
+	return m.finishCommitted(tx, rb.finalize())
 }
 
 func (m *Manager) runRemovalHook(tx model.Transaction, rb *transactionRollback, p model.InstalledPackage, name string) error {
@@ -782,10 +832,48 @@ func copyHooks(in map[string]string) map[string]string {
 	return out
 }
 
-func (m *Manager) Autoremove(yes,autoSnapshot bool)error{
-	for{db,err:=store.LoadDBFor(m.User);if err!=nil{return err};var c []string
-		for name,p:=range db.Packages{if p.Explicit{continue};needed:=false;for otherName,other:=range db.Packages{if otherName!=name&&dependsOn(other.Dependencies,name){needed=true;break}};if !needed{c=append(c,name)}}
-		if len(c)==0{fmt.Println("No automatically installed packages can be removed.");return nil};sort.Strings(c);if err:=m.RemoveMany(c,yes,autoSnapshot);err!=nil{return err};if !yes{return nil}}
+func (m *Manager) Autoremove(yes, autoSnapshot bool) error {
+	if err := m.requirePrivileges("autoremove"); err != nil {
+		return err
+	}
+	// Keep candidate discovery and removal under the same transaction lock.
+	// Otherwise a concurrent install could make a package explicit after it
+	// was selected for autoremove but before RemoveMany acquires the lock.
+	return withLock(m.Paths.State, func() error {
+		for {
+			db, err := store.LoadDBFor(m.User)
+			if err != nil {
+				return err
+			}
+			var candidates []string
+			for name, pkg := range db.Packages {
+				if pkg.Explicit {
+					continue
+				}
+				needed := false
+				for otherName, other := range db.Packages {
+					if otherName != name && dependsOn(other.Dependencies, name) {
+						needed = true
+						break
+					}
+				}
+				if !needed {
+					candidates = append(candidates, name)
+				}
+			}
+			if len(candidates) == 0 {
+				fmt.Println("No automatically installed packages can be removed.")
+				return nil
+			}
+			sort.Strings(candidates)
+			if err := m.removeManyLocked(candidates, yes, autoSnapshot); err != nil {
+				return err
+			}
+			if !yes {
+				return nil
+			}
+		}
+	})
 }
 
 func (m *Manager) Clean()error{if err:=os.RemoveAll(m.Paths.Cache);err!=nil{return err};fmt.Println("Package cache cleaned.");return nil}
