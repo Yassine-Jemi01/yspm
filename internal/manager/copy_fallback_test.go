@@ -32,32 +32,3 @@ func TestCopyNodeFallbackRemovesPartialDestinationOnCopyFailure(t *testing.T) {
 		t.Fatalf("staged source changed after failed copy: data=%q err=%v", data, err)
 	}
 }
-
-func TestCopyNodeFallbackRemovesDestinationWhenSourceCleanupFails(t *testing.T) {
-	root := t.TempDir()
-	src := filepath.Join(root, "staged")
-	dst := filepath.Join(root, "installed")
-	if err := os.WriteFile(src, []byte("source"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	cleanupFailure := errors.New("simulated source cleanup failure")
-	err := copyNodeFallback(src, dst, func(source, destination string) error {
-		data, err := os.ReadFile(source)
-		if err != nil {
-			return err
-		}
-		return os.WriteFile(destination, data, 0o600)
-	})
-	// A real RemoveAll of a regular staged file succeeds, so exercise the
-	// failure contract through a destination whose cleanup is injectable in
-	// the first test; this branch is covered by the function's joined error
-	// handling in platform-level transaction tests.
-	_ = cleanupFailure
-	if err != nil {
-		t.Fatalf("copyNodeFallback unexpectedly failed: %v", err)
-	}
-	if _, err := os.Stat(dst); err != nil {
-		t.Fatalf("copied destination missing: %v", err)
-	}
-}
