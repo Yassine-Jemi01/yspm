@@ -66,7 +66,7 @@ func newReleaseUpgradeFixture(t *testing.T, postinstall string) (*Manager, strin
 		Name: "release-smoke", Version: "2.0.0", Revision: 1,
 		Description: "YSPM release-upgrade integration fixture",
 		OS:          "linux", Architecture: "x86_64", License: "MIT",
-		ABI:         "yspm-abi-2", Kind: "system", Format: "yspkg",
+		ABI: "yspm-abi-2", Kind: "system", Format: "yspkg",
 		ConfigFiles: []string{"etc/release-smoke.conf"},
 	}
 	if err := repo.BuildPackage(packageRoot, archive, pkg, scriptsDir); err != nil {
