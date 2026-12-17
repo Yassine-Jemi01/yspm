@@ -233,13 +233,9 @@ func (m *Manager) runTransaction(action string,requested []string,yes,upgrade,au
 		if err:=m.validateConflicts(staged,db);err!=nil{return m.finishFailed(tx,err)}
 		rollback:=&transactionRollback{}
 		for _,sp:=range staged{
-			if err:=m.runScript(sp,"preinstall");err!=nil{return m.finishFailedWithRollback(tx, rollback, err)}
-			if err:=m.commitPackage(sp,db,rollback);err!=nil{return m.finishFailedWithRollback(tx, rollback, err)}
-			hook:="postinstall";if sp.HardcoreLegacy{hook="install"}
-			if err:=m.runScript(sp,hook);err!=nil{return m.finishFailedWithRollback(tx, rollback, err)}
-			if err:=ApplyServices(m,sp.Pkg);err!=nil{return m.finishFailedWithRollback(tx, rollback, err)};if err:=ApplyTriggers(m,sp.Pkg);err!=nil{return m.finishFailedWithRollback(tx, rollback, err)}
-			installed:=m.installedFromStage(sp)
-			installed.Explicit=containsName(plan.Requested,sp.Pkg.Name)||installed.Explicit
+			old:=db.Packages[sp.Pkg.Name]
+			installed,applyErr:=m.applyStagedPackage(sp,db,rollback,containsName(plan.Requested,sp.Pkg.Name)||old.Explicit)
+			if applyErr!=nil{return m.finishFailedWithRollback(tx, rollback, applyErr)}
 			db.Packages[sp.Pkg.Name]=installed
 		}
 		if err:=store.SaveDBFor(m.User,db);err!=nil{return m.finishFailedWithRollback(tx, rollback, err)}
@@ -252,7 +248,7 @@ func (m *Manager) resolve(idx model.Index,db model.Database,requested []string,u
 	providerByRequest:=map[string]string{}
 	roots:=append([]string(nil),requested...)
 	queue:=append([]string(nil),roots...)
-	if upgrade{for name,installed:=range db.Packages{candidate,e:=m.findSatisfying(name,"",idx);if e==nil&&(compareVersion(candidate.Version,installed.Version)>0||candidate.Revision>installed.Revision){queue=append(queue,name);roots=append(roots,name)}}}
+	if upgrade{for name,installed:=range db.Packages{candidate,e:=m.findSatisfying(name,"",idx);if e==nil&&packageNeedsUpgrade(candidate,installed,idx){queue=append(queue,name);roots=append(roots,name)}}}
 	seen:=map[string]bool{}
 	for len(queue)>0{
 		expr:=queue[0];queue=queue[1:]
@@ -288,7 +284,7 @@ func (m *Manager) resolve(idx model.Index,db model.Database,requested []string,u
 	for packageKey,p:=range chosen{
 		if !reachable[packageKey] { continue }
 		current,ok:=db.Packages[p.Name]
-		if !ok||compareVersion(p.Version,current.Version)>0||p.Revision>current.Revision{pkgs=append(pkgs,p)}
+		if !ok||packageNeedsUpgrade(p,current,idx){pkgs=append(pkgs,p)}
 	}
 	sort.Slice(pkgs,func(i,j int)bool{return pkgs[i].Name<pkgs[j].Name})
 	for _,p:=range pkgs{
@@ -298,6 +294,20 @@ func (m *Manager) resolve(idx model.Index,db model.Database,requested []string,u
 		}
 	}
 	return resolvedPlan{Packages:pkgs,Requested:requested},nil
+}
+
+func packageNeedsUpgrade(candidate model.Package, installed model.InstalledPackage, idx model.Index) bool {
+	if compareVersion(candidate.Version, installed.Version) > 0 || candidate.Revision > installed.Revision {
+		return true
+	}
+	candidateABI := candidate.ABI
+	if candidateABI == "" {
+		candidateABI = idx.ABI
+	}
+	if candidateABI != installed.ABI || candidate.Architecture != installed.Architecture || candidate.Format != installed.Format {
+		return true
+	}
+	return candidate.SHA256 != installed.Checksum
 }
 
 func (m *Manager) chooseWithConstraints(r dependencyRequest,constraints []string,idx model.Index)(model.Package,error){
@@ -641,6 +651,31 @@ func copyNode(src, dst string) error {
 		return closeInErr
 	}
 	return nil
+}
+
+func (m *Manager) applyStagedPackage(sp stagedPackage, db model.Database, rb *transactionRollback, explicit bool) (model.InstalledPackage, error) {
+	if err := m.runScript(sp, "preinstall"); err != nil {
+		return model.InstalledPackage{}, err
+	}
+	if err := m.commitPackage(sp, db, rb); err != nil {
+		return model.InstalledPackage{}, err
+	}
+	hook := "postinstall"
+	if sp.HardcoreLegacy {
+		hook = "install"
+	}
+	if err := m.runScript(sp, hook); err != nil {
+		return model.InstalledPackage{}, err
+	}
+	if err := ApplyServices(m, sp.Pkg); err != nil {
+		return model.InstalledPackage{}, err
+	}
+	if err := ApplyTriggers(m, sp.Pkg); err != nil {
+		return model.InstalledPackage{}, err
+	}
+	installed := m.installedFromStage(sp)
+	installed.Explicit = explicit
+	return installed, nil
 }
 
 func (m *Manager) installedFromStage(sp stagedPackage)model.InstalledPackage{
