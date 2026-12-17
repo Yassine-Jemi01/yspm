@@ -37,8 +37,7 @@ func RemovePackageFiles(m *Manager, p model.InstalledPackage, rb *transactionRol
 		backup:=filepath.Join(m.Paths.Staging,"rollback-remove",p.Name,rel)
 		if err:=os.MkdirAll(filepath.Dir(backup),0o755);err!=nil{return err}
 		if err:=os.Rename(target,backup);err!=nil{
-			if err:=copyNode(target,backup);err!=nil{return err}
-			if err:=os.RemoveAll(target);err!=nil{return err}
+			if err:=copyNodeFallback(target,backup,copyNode);err!=nil{return err}
 		}
 		rb.entries=append(rb.entries,rollbackEntry{target:target,backup:backup})
 	}
