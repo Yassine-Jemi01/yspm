@@ -121,6 +121,8 @@ func ReadPackageMetadata(path string) (pkg model.Package, retErr error) {
 		return model.Package{}, err
 	}
 	defer func() { retErr = errors.Join(retErr, r.Close()) }()
+
+	metadataSeen := false
 	for {
 		h, err := r.Next()
 		if err != nil {
@@ -129,8 +131,14 @@ func ReadPackageMetadata(path string) (pkg model.Package, retErr error) {
 		if h == nil {
 			break
 		}
-		if h.Name != "metadata.json" || h.Typeflag != tar.TypeReg {
+		if h.Name != "metadata.json" {
 			continue
+		}
+		if h.Typeflag != tar.TypeReg {
+			return model.Package{}, errors.New("metadata.json must be a regular file")
+		}
+		if metadataSeen {
+			return model.Package{}, errors.New("package contains duplicate metadata.json entries")
 		}
 		data, err := io.ReadAll(io.LimitReader(r.tar, (64<<20)+1))
 		if err != nil {
@@ -142,9 +150,12 @@ func ReadPackageMetadata(path string) (pkg model.Package, retErr error) {
 		if err := json.Unmarshal(data, &pkg); err != nil {
 			return model.Package{}, fmt.Errorf("invalid package metadata: %w", err)
 		}
-		return pkg, nil
+		metadataSeen = true
 	}
-	return model.Package{}, errors.New("package does not contain metadata.json")
+	if !metadataSeen {
+		return model.Package{}, errors.New("package does not contain metadata.json")
+	}
+	return pkg, nil
 }
 
 func ReadPackageData(path string) (out PackageData, retErr error) {
