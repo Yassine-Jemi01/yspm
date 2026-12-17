@@ -69,3 +69,16 @@ func TestApplyStagedPackageFailureCanRollbackCommittedFiles(t *testing.T) {
 		t.Fatalf("package file survived rollback: %v", err)
 	}
 }
+
+
+func TestValidateReleaseTargetRejectsMismatchedRepositoryIndex(t *testing.T) {
+	if err := validateReleaseTarget("46", "45"); err == nil {
+		t.Fatal("expected mismatched target release to be rejected")
+	}
+	if err := validateReleaseTarget("46", "46"); err != nil {
+		t.Fatalf("matching target release rejected: %v", err)
+	}
+	if err := validateReleaseTarget("", "46"); err == nil {
+		t.Fatal("expected empty requested release to be rejected")
+	}
+}
