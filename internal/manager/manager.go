@@ -258,7 +258,7 @@ func (m *Manager) resolve(idx model.Index,db model.Database,requested []string,u
 		key:=r.Name+"@"+r.Arch;constraints[key]=append(constraints[key],r.Op+r.Version)
 		if seen[expr]{continue};seen[expr]=true
 		p,e:=m.chooseWithConstraints(r, constraints[key], idx);if e!=nil{return resolvedPlan{},fmt.Errorf("resolve %q: %w",expr,e)}
-		packageKey:=p.Name+":"+p.Architecture;packageConstraints[packageKey]=append(packageConstraints[packageKey],constraints[r.Name+"@"+r.Arch]...);if !allSatisfied(p.Version,packageConstraints[packageKey]){return resolvedPlan{},fmt.Errorf("conflicting dependency constraints select %s %s (%s)",p.Name,p.Version,strings.Join(packageConstraints[packageKey],", "))};chosen[packageKey]=p
+		packageKey:=p.Name+":"+p.Architecture;packageConstraints[packageKey]=append(packageConstraints[packageKey],constraints[r.Name+"@"+r.Arch]...);if !allSatisfied(p.Version,packageConstraints[packageKey]){resolved,resolveErr:=m.chooseWithConstraints(dependencyRequest{Name:p.Name,Arch:p.Architecture},packageConstraints[packageKey],idx);if resolveErr!=nil{return resolvedPlan{},fmt.Errorf("conflicting dependency constraints for %s (%s): %w",p.Name,strings.Join(packageConstraints[packageKey],", "),resolveErr)};p=resolved};chosen[packageKey]=p
 		for _,d:=range p.Dependencies{queue=append(queue,string(d))}
 		queue = append(queue, p.SharedRequires...)
 	}
