@@ -104,6 +104,16 @@ func (r *boundedPackageTarReader) Next() (*tar.Header, error) {
 	return header, nil
 }
 
+func (r *boundedPackageTarReader) Finish() error {
+	if _, err := io.Copy(io.Discard, r.limited); err != nil {
+		return fmt.Errorf("verify complete package gzip stream: %w", err)
+	}
+	if r.limited.N <= 0 {
+		return fmt.Errorf("package expanded archive exceeds %d-byte limit", maxTarStreamBytes)
+	}
+	return nil
+}
+
 func (r *boundedPackageTarReader) Close() error {
 	var closeErr error
 	if err := r.gzip.Close(); err != nil {
@@ -152,6 +162,9 @@ func ReadPackageMetadata(path string) (pkg model.Package, retErr error) {
 		}
 		metadataSeen = true
 	}
+	if err := r.Finish(); err != nil {
+		return model.Package{}, err
+	}
 	if !metadataSeen {
 		return model.Package{}, errors.New("package does not contain metadata.json")
 	}
@@ -197,6 +210,9 @@ func ReadPackageData(path string) (out PackageData, retErr error) {
 			}
 			out.Scripts[strings.TrimPrefix(h.Name, "scripts/")] = string(data)
 		}
+	}
+	if err := r.Finish(); err != nil {
+		return PackageData{}, err
 	}
 	if !metadataSeen || out.Metadata.Name == "" {
 		return PackageData{}, errors.New("package metadata missing name")
@@ -432,6 +448,9 @@ func ListPackageFiles(path string) (out []model.FileEntry, retErr error) {
 			return nil, fmt.Errorf("unsupported package archive entry type %q", h.Typeflag)
 		}
 		out = append(out, entry)
+	}
+	if err := r.Finish(); err != nil {
+		return nil, err
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
 	return out, nil
