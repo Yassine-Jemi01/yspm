@@ -140,7 +140,7 @@ func (m *Manager) List(upgradable,explicit bool)([]model.InstalledPackage,error)
 		if explicit&&!p.Explicit{continue}
 		if upgradable{
 			candidate,e:=m.findSatisfying(p.Name,"",idx)
-			if e!=nil||compareVersion(candidate.Version,p.Version)<=0{continue}
+			if e!=nil||!packageNeedsUpgrade(candidate,p,idx){continue}
 		}
 		out=append(out,p)
 	}
