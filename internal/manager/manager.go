@@ -908,6 +908,16 @@ func (m *Manager) History()error{db,err:=store.LoadDBFor(m.User);if err!=nil{ret
 func (m *Manager) Transaction(id string)error{t,err:=store.GetTransactionFor(m.User,id);if err!=nil{return err};fmt.Printf("ID: %s\nAction: %s\nStatus: %s\nStarted: %s\n",t.ID,t.Action,t.Status,t.StartedAt.Format(time.RFC3339));if !t.FinishedAt.IsZero(){fmt.Printf("Finished: %s\n",t.FinishedAt.Format(time.RFC3339))};if t.Error!=""{fmt.Printf("Error: %s\n",t.Error)};return nil}
 func (m *Manager) Release()error{db,err:=store.LoadDBFor(m.User);if err!=nil{return err};idx,err:=m.index();if err!=nil{return err};fmt.Printf("Installed release: %s\nRepository release: %s\nABI: %s\nPackages installed: %d\n",db.Release,idx.Release,valueOr(db.ABI,"none"),len(db.Packages));return nil}
 
+func validateReleaseTarget(requested, actual string) error {
+	if strings.TrimSpace(requested) == "" || strings.TrimSpace(actual) == "" {
+		return errors.New("requested release and repository release must be non-empty")
+	}
+	if strings.TrimSpace(requested) != strings.TrimSpace(actual) {
+		return fmt.Errorf("requested release %s but repository index declares release %s", requested, actual)
+	}
+	return nil
+}
+
 func (m *Manager) UpgradeRelease(release string, yes, autoSnapshot bool) error {
 	if err := m.requirePrivileges("release upgrade"); err != nil {
 		return err
@@ -930,27 +940,32 @@ func (m *Manager) UpgradeRelease(release string, yes, autoSnapshot bool) error {
 		if err := repo.ValidateStableIndex(idx); err != nil {
 			return err
 		}
+		if err := validateReleaseTarget(release, idx.Release); err != nil {
+			return err
+		}
 		if !yes {
 			fmt.Printf("Upgrade release %s -> %s? [y/N] ", db.Release, release)
 			if !confirm("") {
 				return nil
 			}
 		}
+		oldRepo := m.repository
+		m.repository = source
+		defer func() { m.repository = oldRepo }()
+
 		plan, err := m.resolve(idx, db, nil, true)
 		if err != nil {
 			return fmt.Errorf("release resolution failed: %w", err)
 		}
 
-		oldRepo := m.repository
-		m.repository = source
-		defer func() { m.repository = oldRepo }()
-
+		snapshotID := ""
 		if autoSnapshot && !m.User {
-			if _, err := CreateSnapshot(m); err != nil {
+			snapshotID, err = CreateSnapshot(m)
+			if err != nil {
 				return fmt.Errorf("create pre-release-upgrade snapshot: %w", err)
 			}
 		}
-		tx, err := m.startTransaction("release-upgrade", namesFromPackages(plan.Packages), "")
+		tx, err := m.startTransaction("release-upgrade", namesFromPackages(plan.Packages), snapshotID)
 		if err != nil {
 			return err
 		}
