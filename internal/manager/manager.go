@@ -880,10 +880,12 @@ func (m *Manager) UpgradeRelease(release string, yes, autoSnapshot bool) error {
 			return m.finishFailed(tx, err)
 		}
 		for _, sp := range staged {
-			if err := m.commitPackage(sp, db, rb); err != nil {
-				return m.finishFailedWithRollback(tx, rb, err)
+			old := db.Packages[sp.Pkg.Name]
+			installed, applyErr := m.applyStagedPackage(sp, db, rb, old.Explicit)
+			if applyErr != nil {
+				return m.finishFailedWithRollback(tx, rb, applyErr)
 			}
-			db.Packages[sp.Pkg.Name] = m.installedFromStage(sp)
+			db.Packages[sp.Pkg.Name] = installed
 		}
 		db.Release, db.ABI = idx.Release, idx.ABI
 		if err := store.SaveDBFor(m.User, db); err != nil {
