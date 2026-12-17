@@ -84,3 +84,23 @@ func TestReadPackageMetadataRejectsCorruptGzipTrailer(t *testing.T) {
 		t.Fatal("expected package file-list reader to reject a corrupt gzip trailer")
 	}
 }
+
+
+func TestBuildPackageRejectsSymlinkEscapingPackageRoot(t *testing.T) {
+	root := t.TempDir()
+	if err := os.Symlink("../../outside", filepath.Join(root, "escape")); err != nil {
+		t.Skipf("symlinks are unavailable: %v", err)
+	}
+	output := filepath.Join(t.TempDir(), "unsafe.yspkg")
+	pkg := model.Package{
+		Name: "unsafe-symlink", Version: "1.0.0", OS: "linux",
+		Architecture: "x86_64", ABI: "yspm-abi-1",
+		Format: PackageFormat, License: "GPL-3.0",
+	}
+	if err := BuildPackage(root, output, pkg, ""); err == nil {
+		t.Fatal("expected package builder to reject a symlink escaping its root")
+	}
+	if _, err := os.Stat(output); !os.IsNotExist(err) {
+		t.Fatalf("unsafe package archive should not be created: %v", err)
+	}
+}
