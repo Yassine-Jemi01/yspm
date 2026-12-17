@@ -7,6 +7,7 @@ import (
 
 	"github.com/Yassine-Jemi01/yspm/internal/config"
 	"github.com/Yassine-Jemi01/yspm/internal/model"
+	"github.com/Yassine-Jemi01/yspm/internal/store"
 )
 
 func stagedLifecycleFixture(t *testing.T, postinstall string) (*Manager, stagedPackage, *transactionRollback) {
@@ -80,5 +81,21 @@ func TestValidateReleaseTargetRejectsMismatchedRepositoryIndex(t *testing.T) {
 	}
 	if err := validateReleaseTarget("", "46"); err == nil {
 		t.Fatal("expected empty requested release to be rejected")
+	}
+}
+
+
+func TestNewSelectsRepositoryForInstalledRelease(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("YSPM_REPOSITORY", "https://repo.example/releases/1/index.json")
+	if err := store.SaveDBFor(true, model.Database{Release: "2"}); err != nil {
+		t.Fatalf("save installed release database: %v", err)
+	}
+
+	m := New(true, "x86_64")
+	want := "https://repo.example/releases/2/index.json"
+	if m.repository != want {
+		t.Fatalf("repository = %q, want %q", m.repository, want)
 	}
 }
