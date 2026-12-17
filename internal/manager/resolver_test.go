@@ -137,3 +137,51 @@ func TestResolveCombinesConstraintsAcrossProvideAlias(t *testing.T) {
 		t.Fatalf("resolved packages = %#v, want app and provider 1.5.0", plan.Packages)
 	}
 }
+
+
+func TestResolveDropsDependenciesOfSupersededProviderVersion(t *testing.T) {
+	m := New(true, "x86_64")
+	app := packageForResolver("app", "1.0.0")
+	// The alias first selects provider 2.5.0. The direct constraint then
+	// forces provider 1.5.0, so only the latter's dependency is reachable.
+	app.Dependencies = []model.Dependency{"virtual>=1.0", "provider<2.0"}
+
+	oldProvider := packageForResolver("provider", "1.5.0")
+	oldProvider.Provides = []string{"virtual"}
+	oldProvider.Dependencies = []model.Dependency{"old-runtime>=1.0"}
+	newProvider := packageForResolver("provider", "2.5.0")
+	newProvider.Provides = []string{"virtual"}
+	newProvider.Dependencies = []model.Dependency{"new-runtime>=1.0"}
+
+	oldRuntime := packageForResolver("old-runtime", "1.0.0")
+	newRuntime := packageForResolver("new-runtime", "1.0.0")
+	idx := model.Index{
+		Release: "1",
+		Channel: "stable",
+		ABI:     "test-abi-1",
+		Packages: []model.Package{app, oldProvider, newProvider, oldRuntime, newRuntime},
+	}
+	db := model.Database{
+		Release:  "1",
+		ABI:      "test-abi-1",
+		Packages: map[string]model.InstalledPackage{},
+	}
+
+	plan, err := m.resolve(idx, db, []string{"app"}, false)
+	if err != nil {
+		t.Fatalf("resolve app: %v", err)
+	}
+	got := make(map[string]string, len(plan.Packages))
+	for _, p := range plan.Packages {
+		got[p.Name] = p.Version
+	}
+	if got["provider"] != "1.5.0" || got["old-runtime"] != "1.0.0" {
+		t.Fatalf("final plan = %#v, want provider 1.5.0 and old-runtime", got)
+	}
+	if _, ok := got["new-runtime"]; ok {
+		t.Fatalf("stale dependency of superseded provider leaked into plan: %#v", got)
+	}
+	if len(got) != 3 {
+		t.Fatalf("final plan contains unrelated packages: %#v", got)
+	}
+}
