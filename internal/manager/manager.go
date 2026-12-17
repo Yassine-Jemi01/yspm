@@ -248,7 +248,7 @@ func (m *Manager) runTransaction(action string,requested []string,yes,upgrade,au
 }
 
 func (m *Manager) resolve(idx model.Index,db model.Database,requested []string,upgrade bool)(resolvedPlan,error){
-	chosen:=map[string]model.Package{};constraints:=map[string][]string{}
+	chosen:=map[string]model.Package{};constraints:=map[string][]string{};packageConstraints:=map[string][]string{}
 	queue:=append([]string(nil),requested...)
 	if upgrade{for name,installed:=range db.Packages{candidate,e:=m.findSatisfying(name,"",idx);if e==nil&&(compareVersion(candidate.Version,installed.Version)>0||candidate.Revision>installed.Revision){queue=append(queue,name)}}}
 	seen:=map[string]bool{}
@@ -258,7 +258,7 @@ func (m *Manager) resolve(idx model.Index,db model.Database,requested []string,u
 		key:=r.Name+"@"+r.Arch;constraints[key]=append(constraints[key],r.Op+r.Version)
 		if seen[expr]{continue};seen[expr]=true
 		p,e:=m.chooseWithConstraints(r, constraints[key], idx);if e!=nil{return resolvedPlan{},fmt.Errorf("resolve %q: %w",expr,e)}
-		chosen[p.Name+":"+p.Architecture]=p
+		packageKey:=p.Name+":"+p.Architecture;packageConstraints[packageKey]=append(packageConstraints[packageKey],constraints[r.Name+"@"+r.Arch]...);if !allSatisfied(p.Version,packageConstraints[packageKey]){return resolvedPlan{},fmt.Errorf("conflicting dependency constraints select %s %s (%s)",p.Name,p.Version,strings.Join(packageConstraints[packageKey],", "))};chosen[packageKey]=p
 		for _,d:=range p.Dependencies{queue=append(queue,string(d))}
 		queue = append(queue, p.SharedRequires...)
 	}
